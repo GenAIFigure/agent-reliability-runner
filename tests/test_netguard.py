@@ -1,0 +1,731 @@
+from __future__ import annotations
+
+import gzip
+import ipaddress
+import socket
+from collections.abc import AsyncIterator
+from typing import Any
+
+import httpcore
+import httpx
+import pytest
+
+from reliability_runner import netguard
+from reliability_runner.config import Settings
+from reliability_runner.netguard import (
+    CompressedResponse,
+    GuardError,
+    InvalidJSONResponse,
+    ResponseTooLarge,
+    SecretError,
+    TargetHTTPError,
+    VettingBackend,
+    blocked_reason,
+    check_header_names,
+    check_plain_headers,
+    check_secrets_for_submit,
+    check_url_shape,
+    describe_failure,
+    make_client,
+    parse_json,
+    post_json_limited,
+    secret_headers,
+    secret_value,
+    url_host,
+    vet_host,
+)
+
+BLOCKED = [
+    "127.0.0.1",
+    "127.255.255.254",
+    "10.0.0.1",
+    "172.16.0.1",
+    "172.31.255.254",
+    "192.168.1.1",
+    "169.254.169.254",
+    "100.64.0.1",
+    "100.127.255.254",
+    "0.0.0.0",  # noqa: S104
+    "224.0.0.1",
+    "240.0.0.1",
+    "255.255.255.255",
+    "192.0.2.1",
+    "198.18.0.1",
+    "::1",
+    "::",
+    "fe80::1",
+    "fc00::1",
+    "fd12:3456::1",
+    "ff02::1",
+    "::ffff:127.0.0.1",
+    "::ffff:10.0.0.1",
+    "::ffff:169.254.169.254",
+    "::127.0.0.1",
+    "64:ff9b::a9fe:a9fe",
+    "64:ff9b::7f00:1",
+    "64:ff9b:1::1",
+    "2002:7f00:1::",
+    "2001::1",
+    "2001:db8::1",
+]
+PUBLIC = ["93.184.216.34", "8.8.8.8", "2606:4700:4700::1111", "::ffff:8.8.8.8"]
+
+# Allowed once private networks are allowed.
+PRIVATE_OK = [
+    "127.0.0.1",
+    "::1",
+    "10.0.0.1",
+    "172.16.0.1",
+    "192.168.1.1",
+    "100.64.0.1",
+    "fc00::1",
+    "::ffff:127.0.0.1",
+    # Tunnel and translation forms of private addresses are private, not metadata.
+    "2002:7f00:1::",
+    "2001:0:1:2:3:4:f5ff:fffe",  # Teredo client 10.0.0.1
+    "::ffff:0:a00:1",  # SIIT 10.0.0.1
+]
+# Blocked in every mode: metadata, link-local, multicast, unspecified.
+ALWAYS_BLOCKED = [
+    "169.254.169.254",
+    "169.254.170.2",
+    "169.254.1.1",
+    "100.100.100.200",
+    "fd00:ec2::254",
+    "fe80::1",
+    "0.0.0.0",  # noqa: S104
+    "::",
+    "224.0.0.1",
+    "ff02::1",
+    "255.255.255.255",
+    "::ffff:169.254.169.254",
+    "64:ff9b::a9fe:a9fe",
+    # "This network" 0.0.0.0/8.
+    "0.1.2.3",
+    "0.255.255.255",
+    "::ffff:0.1.2.3",
+    # Metadata and link-local addresses embedded in 6to4, Teredo and SIIT forms.
+    "2002:a9fe:a9fe::",
+    "2002:a9fe:a9fe:1:2:3:4:5",
+    "2002:a9fe:aa02::1",
+    "2002:6464:64c8::",
+    "2002:a9fe:101::",
+    "2001:0:4136:e378:8000:63bf:5601:5601",  # Teredo client 169.254.169.254
+    "2001:0:1:2:3:4:5601:55fd",  # Teredo client 169.254.170.2
+    "::ffff:0:a9fe:a9fe",  # SIIT 169.254.169.254
+    "::ffff:0:6464:64c8",  # SIIT 100.100.100.200
+    "::ffff:0:e000:1",  # SIIT 224.0.0.1
+]
+
+
+def ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    return ipaddress.ip_address(value)
+
+
+@pytest.mark.parametrize("address", BLOCKED)
+def test_blocked_ranges(address: str) -> None:
+    assert blocked_reason(ip(address)) is not None
+
+
+@pytest.mark.parametrize("address", PUBLIC)
+def test_public_addresses_allowed(address: str) -> None:
+    assert blocked_reason(ip(address)) is None
+    assert blocked_reason(ip(address), allow_private=True) is None
+
+
+@pytest.mark.parametrize("address", PRIVATE_OK)
+def test_allow_private_lets_private_addresses_through(address: str) -> None:
+    assert blocked_reason(ip(address)) is not None
+    assert blocked_reason(ip(address), allow_private=True) is None
+
+
+@pytest.mark.parametrize("address", ALWAYS_BLOCKED)
+def test_metadata_and_link_local_blocked_even_when_private_allowed(address: str) -> None:
+    assert blocked_reason(ip(address), allow_private=True) is not None
+
+
+# --- URL shape --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "url", ["ftp://example.com/", "file:///etc/passwd", "gopher://example.com/", "ws://x/"]
+)
+def test_other_schemes_rejected(url: str) -> None:
+    with pytest.raises(GuardError):
+        check_url_shape(url, allow_private=True)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:pw@agent.example.com/",
+        "https://user@agent.example.com/",
+        "https://@agent.example.com/",
+    ],
+)
+def test_userinfo_rejected(url: str) -> None:
+    with pytest.raises(GuardError, match="credentials"):
+        check_url_shape(url, allow_private=True)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://agent.example.com\\@127.0.0.1/",
+        "http://agent.example.com /x",
+        "http://agent.example.com/\nx",
+    ],
+)
+def test_parser_confusion_rejected(url: str) -> None:
+    with pytest.raises(GuardError):
+        check_url_shape(url, allow_private=False)
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["2130706433", "0x7f000001", "0177.0.0.1", "127.1", "0x7f.0.0.1", "017700000001", "10.1"],
+)
+def test_non_canonical_ipv4_rejected(host: str) -> None:
+    # httpx rejects some forms itself (invalid URL); the guard rejects the rest.
+    with pytest.raises(GuardError, match=r"non-canonical|invalid URL"):
+        check_url_shape(f"http://{host}/agent", allow_private=False)
+    # Also with private networks allowed: the literal is ambiguous, not just private.
+    with pytest.raises(GuardError, match=r"non-canonical|invalid URL"):
+        check_url_shape(f"http://{host}/agent", allow_private=True)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1/",
+        "http://10.0.0.1:8080/",
+        "http://172.16.0.1/",
+        "http://192.168.1.1/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://100.64.0.1/",
+        "http://0.0.0.0/",
+        "http://[::1]/",
+        "http://[fc00::1]/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://[::ffff:7f00:1]/",
+        "http://localhost:8080/",
+        "http://agent.localhost/",
+    ],
+)
+def test_private_literals_rejected(url: str) -> None:
+    with pytest.raises(GuardError):
+        check_url_shape(url, allow_private=False)
+
+
+def test_allow_private_accepts_private_literals_but_not_metadata() -> None:
+    check_url_shape("http://127.0.0.1:8081/agent", allow_private=True)
+    check_url_shape("http://[::1]/", allow_private=True)
+    check_url_shape("http://localhost/", allow_private=True)
+    with pytest.raises(GuardError, match="metadata"):
+        check_url_shape("http://169.254.169.254/", allow_private=True)
+
+
+def test_ipv6_zone_id_rejected() -> None:
+    with pytest.raises(GuardError, match="zone"):
+        check_url_shape("http://[fe80::1%25eth0]/", allow_private=True)
+
+
+@pytest.mark.parametrize("url", ["http://agent.example.com:0/", "http://agent.example.com:99999/"])
+def test_port_out_of_range_rejected(url: str) -> None:
+    with pytest.raises(GuardError):
+        check_url_shape(url, allow_private=True)
+
+
+def test_public_url_accepted() -> None:
+    check_url_shape("https://agent.example.com/v1/run?x=1", allow_private=False)
+    check_url_shape("http://93.184.216.34:8080/", allow_private=False)
+
+
+def test_guard_error_is_a_value_error() -> None:
+    assert issubclass(GuardError, ValueError)
+
+
+# --- connect-time vetting ----------------------------------------------------------------
+
+
+def resolver_for(*answers: list[str]) -> Any:
+    calls: list[str] = []
+
+    async def resolve(host: str, port: int) -> list[str]:
+        calls.append(host)
+        return answers[min(len(calls), len(answers)) - 1]
+
+    resolve.calls = calls  # type: ignore[attr-defined]
+    return resolve
+
+
+class RecordingStream(httpcore.AsyncMockStream):
+    def __init__(self, buffer: list[bytes], log: list[tuple[str, str | None]]) -> None:
+        super().__init__(list(buffer))
+        self._log = log
+
+    async def start_tls(
+        self, ssl_context: Any, server_hostname: str | None = None, timeout: float | None = None
+    ) -> httpcore.AsyncNetworkStream:
+        self._log.append(("tls", server_hostname))
+        return self
+
+
+class RecordingBackend(httpcore.AsyncNetworkBackend):
+    """Fake inner backend: records connects and answers with a canned response."""
+
+    def __init__(self, buffer: list[bytes]) -> None:
+        self.buffer = buffer
+        self.log: list[tuple[str, str | None]] = []
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        self.log.append(("tcp", f"{host}:{port}"))
+        return RecordingStream(self.buffer, self.log)
+
+    async def sleep(self, seconds: float) -> None:
+        return None
+
+
+OK_JSON = [b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"]
+REDIRECT = [b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\r\nContent-Length: 0\r\n\r\n"]
+
+
+async def test_backend_refuses_private_answer_without_connecting() -> None:
+    inner = RecordingBackend(OK_JSON)
+    backend = VettingBackend(resolver_for(["10.0.0.5"]), allow_private=False, inner=inner)
+    with pytest.raises(httpcore.ConnectError, match="private"):
+        await backend.connect_tcp("agent.example.com", 443)
+    assert inner.log == []
+
+
+async def test_backend_connects_to_the_vetted_ip() -> None:
+    inner = RecordingBackend(OK_JSON)
+    backend = VettingBackend(resolver_for(["93.184.216.34"]), allow_private=False, inner=inner)
+    await backend.connect_tcp("agent.example.com", 443)
+    assert inner.log == [("tcp", "93.184.216.34:443")]
+
+
+async def test_backend_rejects_a_mixed_answer() -> None:
+    inner = RecordingBackend(OK_JSON)
+    resolve = resolver_for(["93.184.216.34", "127.0.0.1"])
+    backend = VettingBackend(resolve, allow_private=False, inner=inner)
+    with pytest.raises(httpcore.ConnectError, match="loopback"):
+        await backend.connect_tcp("mixed.example.com", 443)
+    assert inner.log == []
+
+
+async def test_backend_with_allow_private_still_vets() -> None:
+    inner = RecordingBackend(OK_JSON)
+    backend = VettingBackend(resolver_for(["10.0.0.5"]), allow_private=True, inner=inner)
+    await backend.connect_tcp("agent.internal", 80)
+    assert inner.log == [("tcp", "10.0.0.5:80")]
+    metadata = VettingBackend(resolver_for(["169.254.169.254"]), allow_private=True, inner=inner)
+    with pytest.raises(httpcore.ConnectError, match="metadata"):
+        await metadata.connect_tcp("metadata.internal", 80)
+
+
+async def test_backend_refuses_unix_sockets() -> None:
+    backend = VettingBackend(resolver_for(["93.184.216.34"]), allow_private=False)
+    with pytest.raises(httpcore.ConnectError):
+        await backend.connect_unix_socket("/var/run/docker.sock")
+
+
+async def test_vet_host_rejects_non_canonical_literal_at_connect() -> None:
+    with pytest.raises(GuardError, match="non-canonical"):
+        await vet_host("2130706433", 80, resolver_for(["93.184.216.34"]), allow_private=False)
+
+
+async def test_vet_host_reports_resolution_failure() -> None:
+    async def failing(host: str, port: int) -> list[str]:
+        raise socket.gaierror("no such host")
+
+    with pytest.raises(GuardError, match="cannot resolve"):
+        await vet_host("nowhere.example", 80, failing, allow_private=False)
+
+
+async def test_client_tls_keeps_hostname_while_connecting_to_ip() -> None:
+    inner = RecordingBackend(OK_JSON)
+    settings = Settings(environ={})
+    async with make_client(settings, resolver_for(["93.184.216.34"]), inner_backend=inner) as c:
+        answer = await post_json_limited(c, "https://agent.example.com/run", {}, {}, 5, 1024)
+    assert answer == {}
+    assert inner.log == [("tcp", "93.184.216.34:443"), ("tls", "agent.example.com")]
+
+
+async def test_dns_rebinding_blocked_at_connect_time() -> None:
+    # The shape check passes (a hostname, no DNS), then DNS answers loopback.
+    check_url_shape("https://rebind.example.com/", allow_private=False)
+    inner = RecordingBackend(OK_JSON)
+    settings = Settings(environ={})
+    async with make_client(settings, resolver_for(["127.0.0.1"]), inner_backend=inner) as c:
+        with pytest.raises(httpx.ConnectError, match="loopback"):
+            await post_json_limited(c, "https://rebind.example.com/", {}, {}, 5, 1024)
+    assert inner.log == []
+
+
+async def test_redirect_is_not_followed() -> None:
+    inner = RecordingBackend(REDIRECT)
+    settings = Settings(environ={})
+    async with make_client(settings, resolver_for(["93.184.216.34"]), inner_backend=inner) as c:
+        with pytest.raises(TargetHTTPError) as info:
+            await post_json_limited(c, "https://agent.example.com/", {}, {}, 5, 1024)
+    assert info.value.status == 302
+    assert "redirects are not followed" in str(info.value)
+    assert [entry for entry in inner.log if entry[0] == "tcp"] == [("tcp", "93.184.216.34:443")]
+
+
+def test_client_ignores_environment_and_redirects() -> None:
+    client = make_client(Settings(environ={}))
+    assert client.follow_redirects is False
+    assert client.trust_env is False
+
+
+async def test_proxy_environment_is_ignored(
+    http_server: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A proxy on a closed port: the request only succeeds if it goes direct.
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "all_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    settings = Settings(allow_private_networks=True, environ={})
+    async with make_client(settings) as client:
+        answer = await post_json_limited(
+            client, f"{http_server.base}/echo", {"a": 1}, {}, 5, 4096, allow_private=True
+        )
+    assert answer["received"] == {"a": 1}
+
+
+# --- post_json_limited against a real local server ----------------------------------------
+
+
+@pytest.fixture
+async def local_client() -> AsyncIterator[httpx.AsyncClient]:
+    async with make_client(Settings(allow_private_networks=True, environ={})) as client:
+        yield client
+
+
+async def post(client: httpx.AsyncClient, url: str, max_bytes: int = 65536, **kw: Any) -> Any:
+    return await post_json_limited(
+        client,
+        url,
+        kw.pop("body", {"q": 1}),
+        kw.pop("headers", {}),
+        kw.pop("timeout", 5),
+        max_bytes,
+        allow_private=True,
+    )
+
+
+async def test_post_sends_json_and_headers(
+    http_server: Any, local_client: httpx.AsyncClient
+) -> None:
+    answer = await post(local_client, f"{http_server.base}/echo", headers={"X-Key": "abc"})
+    assert answer["received"] == {"q": 1}
+    seen = http_server.requests[0].headers
+    assert seen["x-key"] == "abc"
+    assert seen["content-type"] == "application/json"
+    assert seen["accept-encoding"] == "identity"
+
+
+async def test_loopback_refused_without_allow_private(http_server: Any) -> None:
+    async with make_client(Settings(environ={})) as client:
+        with pytest.raises(GuardError):
+            await post_json_limited(client, f"{http_server.base}/echo", {}, {}, 5, 1024)
+        # Even if the caller skips the shape check, the backend refuses at connect.
+        with pytest.raises(httpx.ConnectError, match="loopback"):
+            await client.post(f"{http_server.base}/echo", json={})
+    assert http_server.requests == []
+
+
+async def test_real_redirect_not_followed(
+    http_server: Any, local_client: httpx.AsyncClient
+) -> None:
+    with pytest.raises(TargetHTTPError) as info:
+        await post(local_client, f"{http_server.base}/redirect")
+    assert info.value.status == 302
+    assert [r.path for r in http_server.requests] == ["/redirect"]
+
+
+async def test_non_2xx_raises(http_server: Any, local_client: httpx.AsyncClient) -> None:
+    with pytest.raises(TargetHTTPError) as info:
+        await post(local_client, f"{http_server.base}/status/500")
+    assert info.value.status == 500
+
+
+async def test_invalid_json_raises(http_server: Any, local_client: httpx.AsyncClient) -> None:
+    with pytest.raises(InvalidJSONResponse):
+        await post(local_client, f"{http_server.base}/notjson")
+
+
+async def test_size_limit_with_content_length(
+    http_server: Any, local_client: httpx.AsyncClient
+) -> None:
+    with pytest.raises(ResponseTooLarge):
+        await post(local_client, f"{http_server.base}/big?n=5000", max_bytes=4096)
+    # Exactly at the limit is fine.
+    answer = await post(local_client, f"{http_server.base}/big?n=4096", max_bytes=4096)
+    assert len(answer) == 4094
+
+
+async def test_size_limit_without_content_length(
+    http_server: Any, local_client: httpx.AsyncClient
+) -> None:
+    with pytest.raises(ResponseTooLarge):
+        await post(local_client, f"{http_server.base}/big-stream?n=200000", max_bytes=8192)
+
+
+async def test_declared_length_rejected_before_reading() -> None:
+    read = []
+
+    async def body() -> AsyncIterator[bytes]:
+        read.append(True)
+        yield b"{}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Length": "999999"}, content=body())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ResponseTooLarge):
+            await post_json_limited(client, "https://agent.example.com/", {}, {}, 5, 1024)
+    assert read == []
+
+
+async def test_streamed_size_limit_counts_chunks() -> None:
+    async def body() -> AsyncIterator[bytes]:
+        for _ in range(100):
+            yield b"x" * 1000
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ResponseTooLarge):
+            await post_json_limited(client, "https://agent.example.com/", {}, {}, 5, 5000)
+
+
+async def test_slow_response_times_out(http_server: Any, local_client: httpx.AsyncClient) -> None:
+    with pytest.raises((TimeoutError, httpx.TimeoutException)):
+        await post(local_client, f"{http_server.base}/slow?s=3", timeout=0.3)
+
+
+async def test_dripping_body_bounded_by_total_timeout(
+    http_server: Any, local_client: httpx.AsyncClient
+) -> None:
+    # Each byte arrives in time for the read timeout; only the total timeout stops it.
+    with pytest.raises((TimeoutError, httpx.TimeoutException)):
+        await post(local_client, f"{http_server.base}/drip?n=40", timeout=0.5)
+
+
+def test_parse_json_is_strict() -> None:
+    assert parse_json(b'{"a": [1, 2.5, null]}') == {"a": [1, 2.5, None]}
+    for bad in (b"NaN", b"[Infinity]", b"", b"{", b"[" * 100_000):
+        with pytest.raises(ValueError):
+            parse_json(bad)
+
+
+# --- secret headers ------------------------------------------------------------------------
+
+
+SECRET = "s3cr3t-value-0123456789"
+
+
+def test_secret_headers_resolve_runner_secret_variables() -> None:
+    settings = Settings(
+        environ={
+            "RUNNER_SECRET_KEY": SECRET,
+            "RUNNER_SECRET_KEY_HOSTS": "agent.example.com",
+            "RUNNER_SECRET_TOKEN": "tok",
+            "RUNNER_SECRET_TOKEN_HOSTS": "other.example.com, agent.example.com",
+        }
+    )
+    headers = secret_headers(
+        {"X-Api-Key": "RUNNER_SECRET_KEY"}, "RUNNER_SECRET_TOKEN", settings, "agent.example.com"
+    )
+    assert headers == {"X-Api-Key": SECRET, "Authorization": "Bearer tok"}
+
+
+def test_missing_secret_names_the_variable_only() -> None:
+    with pytest.raises(SecretError, match="RUNNER_SECRET_MISSING is not set"):
+        secret_headers({"X-Api-Key": "RUNNER_SECRET_MISSING"}, None, Settings(environ={}), "h")
+
+
+def test_non_prefixed_name_is_never_read() -> None:
+    settings = Settings(environ={"HOME": "/home/runner", "RUNNER_API_TOKEN": SECRET})
+    assert settings.secret("HOME") is None
+    assert settings.secret("RUNNER_API_TOKEN") is None
+    with pytest.raises(SecretError, match="not set"):
+        secret_headers({"X-Leak": "RUNNER_API_TOKEN"}, None, settings, "h")
+
+
+@pytest.mark.parametrize("value", [SECRET + "\n", SECRET + "\r\nX-Injected: 1", " " + SECRET])
+def test_bad_header_value_rejected_without_echo(value: str) -> None:
+    settings = Settings(environ={"RUNNER_SECRET_KEY": value, "RUNNER_SECRET_KEY_HOSTS": "h"})
+    with pytest.raises(SecretError) as info:
+        secret_headers({"X-Api-Key": "RUNNER_SECRET_KEY"}, None, settings, "h")
+    assert SECRET not in str(info.value)
+    assert "RUNNER_SECRET_KEY" in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "name", ["Host", "content-length", "Transfer-Encoding", "Proxy-Foo", "X-Reliability-Trial"]
+)
+def test_reserved_header_names_rejected(name: str) -> None:
+    with pytest.raises(GuardError):
+        check_header_names([name], has_bearer=False)
+
+
+def test_authorization_and_bearer_together_rejected() -> None:
+    check_header_names(["Authorization"], has_bearer=False)
+    with pytest.raises(GuardError):
+        check_header_names(["authorization"], has_bearer=True)
+
+
+def test_describe_failure_uses_class_name_for_unknown_http_errors() -> None:
+    exc = httpx.LocalProtocolError(f"Illegal header value {SECRET!r}")
+    assert SECRET not in describe_failure(exc)
+    assert describe_failure(exc) == "HTTP error: LocalProtocolError"
+
+
+# --- fix round: encodings, private pool attribute, embedded metadata, secrets --------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://0.1.2.3/",
+        "http://0.0.0.1:8080/",
+        "http://[2002:a9fe:a9fe::]/",
+        "http://[2001:0:4136:e378:8000:63bf:5601:5601]/",
+        "http://[::ffff:0:a9fe:a9fe]/",
+    ],
+)
+def test_this_network_and_embedded_metadata_refused_with_private_allowed(url: str) -> None:
+    with pytest.raises(GuardError):
+        check_url_shape(url, allow_private=True)
+    with pytest.raises(GuardError):
+        check_url_shape(url, allow_private=False)
+
+
+async def test_compressed_response_refused_before_reading() -> None:
+    read: list[bool] = []
+
+    async def body() -> AsyncIterator[bytes]:
+        read.append(True)
+        yield gzip.compress(b"{}")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["accept-encoding"] == "identity"
+        return httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=body())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(CompressedResponse, match="compressed responses are not accepted"):
+            await post_json_limited(client, "https://agent.example.com/", {}, {}, 5, 1024)
+    assert read == []
+
+
+async def chunks(data: bytes) -> AsyncIterator[bytes]:
+    # A streamed body: httpx decodes a bytes body when the response is built.
+    yield data
+
+
+@pytest.mark.parametrize("encoding", ["identity", "Identity", ""])
+async def test_identity_encoding_accepted(encoding: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, headers={"Content-Encoding": encoding}, content=chunks(b'{"ok": 1}')
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert await post_json_limited(client, "https://a.example.com/", {}, {}, 5, 1024) == {
+            "ok": 1
+        }
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "br", "deflate", "identity, gzip", "zstd"])
+async def test_every_other_encoding_refused(encoding: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Encoding": encoding}, content=chunks(b"{}"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(CompressedResponse):
+            await post_json_limited(client, "https://a.example.com/", {}, {}, 5, 1024)
+
+
+async def test_gzip_body_from_a_real_server_refused(
+    http_server: Any, local_client: httpx.AsyncClient
+) -> None:
+    with pytest.raises(CompressedResponse):
+        await post(local_client, f"{http_server.base}/gzip")
+
+
+async def test_retry_after_is_kept_for_429_and_503_only() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        status = int(request.url.path.strip("/"))
+        return httpx.Response(status, headers={"Retry-After": "7"}, content=b"{}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        for status, expected in ((429, "7"), (503, "7"), (500, None), (302, None)):
+            with pytest.raises(TargetHTTPError) as info:
+                await post_json_limited(client, f"https://a.example.com/{status}", {}, {}, 5, 64)
+            assert info.value.status == status
+            assert info.value.retry_after == expected
+
+
+def test_make_client_refuses_an_unknown_transport_layout(monkeypatch: pytest.MonkeyPatch) -> None:
+    class OtherTransport(httpx.AsyncHTTPTransport):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self._pool = object()  # type: ignore[assignment]
+
+    monkeypatch.setattr(netguard.httpx, "AsyncHTTPTransport", OtherTransport)
+    with pytest.raises(RuntimeError, match="unsupported httpx version"):
+        make_client(Settings(environ={}))
+
+
+def test_secret_value_binding_rules() -> None:
+    settings = Settings(
+        environ={
+            "RUNNER_SECRET_A": "value-a",
+            "RUNNER_SECRET_A_HOSTS": "api.example.com, 127.0.0.1",
+            "RUNNER_SECRET_EMPTY": "",
+            "RUNNER_SECRET_EMPTY_HOSTS": "api.example.com",
+        }
+    )
+    assert secret_value(settings, "RUNNER_SECRET_A", "api.example.com") == "value-a"
+    assert secret_value(settings, "RUNNER_SECRET_A", "127.0.0.1") == "value-a"
+    # Local programs need no host binding.
+    assert secret_value(settings, "RUNNER_SECRET_A", None) == "value-a"
+    assert secret_value(settings, "RUNNER_SECRET_EMPTY", None) == ""
+    with pytest.raises(SecretError, match="not bound to this host") as info:
+        secret_value(settings, "RUNNER_SECRET_A", "evil.example.com")
+    assert "value-a" not in str(info.value)
+    with pytest.raises(SecretError, match="is empty"):
+        secret_value(settings, "RUNNER_SECRET_EMPTY", "api.example.com")
+    with pytest.raises(SecretError, match="is not set"):
+        secret_value(settings, "RUNNER_SECRET_NONE", "api.example.com")
+    # A _HOSTS variable is never a secret itself.
+    with pytest.raises(SecretError):
+        secret_value(settings, "RUNNER_SECRET_A_HOSTS", None)
+    with pytest.raises(GuardError, match="not bound"):
+        check_secrets_for_submit(["RUNNER_SECRET_A"], settings, "evil.example.com")
+    check_secrets_for_submit(["RUNNER_SECRET_A"], settings, url_host("https://API.example.com./x"))
+
+
+def test_plain_header_checks() -> None:
+    check_plain_headers({"X-Tenant": "acme", "Authorization": "Basic x"}, {}, has_bearer=False)
+    for headers, from_env, bearer, message in (
+        ({"Host": "x"}, {}, False, "may not be set"),
+        ({"X-A": "1"}, {"x-a": "RUNNER_SECRET_A"}, False, "both"),
+        ({"Authorization": "x"}, {}, True, "not both"),
+        ({"X-A": "bad\nvalue"}, {}, False, "not allowed"),
+        ({"X-A": " padded"}, {}, False, "not allowed"),
+    ):
+        with pytest.raises(GuardError, match=message) as info:
+            check_plain_headers(headers, from_env, has_bearer=bearer)
+        assert "bad" not in str(info.value)

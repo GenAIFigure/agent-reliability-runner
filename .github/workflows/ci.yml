@@ -1,0 +1,55 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: uv sync --frozen
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy src
+      - run: uv run pytest -q
+
+  # Runs the README quickstart: build, start, one passing and one failing gate.
+  compose-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker compose up -d --build --wait
+      - name: Passing gate exits 0
+        run: docker compose exec -T runner reliability-runner run examples/quickstart.json --server http://127.0.0.1:8080
+      - name: Failing gate exits 1
+        run: |
+          set +e
+          docker compose exec -T runner reliability-runner run examples/quickstart-strict.json --server http://127.0.0.1:8080
+          code=$?
+          set -e
+          echo "exit code ${code}"
+          test "${code}" -eq 1
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs
+      - name: Stop
+        if: always()
+        run: docker compose down

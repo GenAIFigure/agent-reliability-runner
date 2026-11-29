@@ -1,0 +1,61 @@
+services:
+  runner:
+    build: .
+    image: agent-reliability-runner:local
+    ports:
+      # Bound to localhost. Put a TLS reverse proxy in front to expose it.
+      - "127.0.0.1:${RUNNER_PORT:-8080}:8080"
+    environment:
+      # For the local quickstart only: the stub agent has a private address on
+      # the compose network. Remove this line before pointing the runner at
+      # real targets; cloud metadata and link-local addresses stay blocked.
+      RUNNER_ALLOW_PRIVATE_NETWORKS: "true"
+      # For the local quickstart only: no API token. The port below is bound
+      # to 127.0.0.1; set RUNNER_API_TOKEN (16+ characters) and remove this
+      # line before anyone else can reach the server.
+      RUNNER_ALLOW_ANONYMOUS: "true"
+      # For the local quickstart only: the Host names the CLI and curl use on
+      # this machine. Set the real host name when you put a proxy in front.
+      RUNNER_ALLOWED_HOSTS: "localhost,127.0.0.1"
+    volumes:
+      - runner-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      stub:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Seeded stand-in agent for the quickstart. Not published to the host.
+  stub:
+    build: .
+    image: agent-reliability-runner:local
+    command: ["reliability-runner", "stub-agent", "--host", "0.0.0.0", "--port", "8081"]
+    environment:
+      STUB_SEED: "2026"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=3).status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  runner-data:

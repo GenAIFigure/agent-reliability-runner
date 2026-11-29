@@ -1,0 +1,57 @@
+# Example workflow: run the reliability runner in CI and gate the pull request.
+#
+# The runner executes in the job itself (local mode: `run` without --server),
+# so no runner server is needed. As written it runs inside a checkout of this
+# repository and tests the stub agent. For your own agent, replace the "Start
+# the agent" step with whatever starts it (or point the spec at a deployed
+# test environment with --target-url), and replace examples/local.json with
+# your spec. The job fails when the gate fails (exit code 1) or the run fails
+# (exit code 2); the JUnit report is uploaded either way.
+name: agent-reliability
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reliability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen --no-dev
+
+      - name: Start the agent
+        run: nohup uv run --no-dev reliability-runner stub-agent --port 8081 > stub.log 2>&1 &
+
+      - name: Wait for the agent
+        # Fails the step when the agent is not up after 30 attempts.
+        run: curl --retry 30 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8081/health
+
+      - name: Run and gate
+        env:
+          # The agent listens on localhost in this job.
+          RUNNER_ALLOW_PRIVATE_NETWORKS: "true"
+        run: >
+          uv run --no-dev reliability-runner run examples/local.json
+          --junit reliability-junit.xml
+
+      - name: Agent log on failure
+        if: failure()
+        run: cat stub.log
+
+      - name: Upload the JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reliability-junit
+          path: reliability-junit.xml
+          if-no-files-found: warn

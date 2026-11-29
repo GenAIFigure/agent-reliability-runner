@@ -1,0 +1,12 @@
+{
+  "matrix": {
+    "check_order_status": "PPPPP",
+    "cancel_order": "PPFPP",
+    "change_address": "FPFFP",
+    "refund_damaged_item": "FFFFF"
+  },
+  "k": [
+    1,
+    3
+  ]
+}

@@ -1,0 +1,447 @@
+"""Request and result models shared by the API, the runner and the CLI.
+
+Run specs are JSON. Every model forbids unknown keys, so a typo fails loudly
+instead of being ignored.
+"""
+
+from __future__ import annotations
+
+import math
+from enum import StrEnum
+from statistics import NormalDist
+from typing import Annotated, Any, Literal
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+# Hard limits on what one run may ask for. The server can lower some of them
+# through environment variables (see config.py), never raise them.
+MAX_CASES = 500
+MAX_N = 200
+MAX_TRIALS_PER_RUN = 10_000
+MAX_PARALLELISM = 64
+MAX_TIMEOUT_S = 600.0
+# Largest k accepted by POST /score, where n comes from an imported matrix.
+MAX_SCORE_K = 1000
+_Z95 = NormalDist().inv_cdf(0.975)
+
+CASE_ID_PATTERN = r"^[A-Za-z0-9_.:\-]{1,128}$"
+# Secrets are passed by environment variable name only, and only names with
+# this prefix may be read, so a run spec cannot read the server's own settings.
+SECRET_ENV_PATTERN = r"^RUNNER_SECRET_[A-Z0-9_]{1,64}$"  # noqa: S105 (a name pattern, not a secret)
+HEADER_NAME_PATTERN = r"^[A-Za-z0-9\-]{1,64}$"
+# Deepest nesting accepted in case inputs, expected values and schemas. Well
+# below the JSON parser's own limit, so every accepted spec can be read back.
+MAX_JSON_DEPTH = 64
+# Trial details are cut to this many characters wherever they are stored.
+MAX_DETAIL_CHARS = 200
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+def json_depth(value: Any, limit: int = MAX_JSON_DEPTH) -> int:
+    """Nesting depth of a JSON value; stops counting once ``limit`` is passed."""
+    depth = 0
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        item, level = stack.pop()
+        if isinstance(item, dict | list):
+            depth = max(depth, level)
+            if depth > limit:
+                return depth
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, level + 1) for child in children)
+    return depth
+
+
+def _check_depth(value: Any) -> Any:
+    if json_depth(value) > MAX_JSON_DEPTH:
+        raise ValueError(f"JSON nesting deeper than {MAX_JSON_DEPTH} levels")
+    return value
+
+
+JsonValue = Annotated[Any, AfterValidator(_check_depth)]
+
+
+class Outcome(StrEnum):
+    """Result of one trial: one call of the target for one case, then the checker."""
+
+    PASSED = "passed"
+    FAILED = "failed"
+    ERRORED = "errored"
+    TIMED_OUT = "timed_out"
+
+
+class ErrorPolicy(StrEnum):
+    """How errored and timed-out trials enter n.
+
+    fail: they count as failed trials (default, the conservative choice).
+    exclude: they are left out of n and reported separately, as ADK does with
+    crashed and undecided runs. As in ADK, excluded trials still fail the gate
+    unless the gate tolerates them (Gate.max_excluded_per_case).
+    """
+
+    FAIL = "fail"
+    EXCLUDE = "exclude"
+
+
+class RunStatus(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    CANCELLING = "cancelling"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    FAILED = "failed"
+
+
+TERMINAL_STATUSES = frozenset({RunStatus.COMPLETED, RunStatus.CANCELLED, RunStatus.FAILED})
+
+
+# --- targets -----------------------------------------------------------------
+
+
+class HttpTarget(_Strict):
+    """POST the case input as the JSON body to ``url``; the answer is ``answer_path``."""
+
+    type: Literal["http"] = "http"
+    url: str = Field(min_length=1, max_length=2048)
+    answer_path: str = Field(default="$", max_length=256)
+    # Header name -> environment variable name holding the value.
+    headers_from_env: dict[
+        Annotated[str, Field(pattern=HEADER_NAME_PATTERN)],
+        Annotated[str, Field(pattern=SECRET_ENV_PATTERN)],
+    ] = Field(default_factory=dict, max_length=16)
+    # Sent as "Authorization: Bearer <value>".
+    bearer_token_env: Annotated[str, Field(pattern=SECRET_ENV_PATTERN)] | None = None
+    # Plain, non-secret headers. Stored with the spec and returned by the API.
+    headers: dict[
+        Annotated[str, Field(pattern=HEADER_NAME_PATTERN)],
+        Annotated[str, Field(max_length=1024)],
+    ] = Field(default_factory=dict, max_length=16)
+    # Extra attempts after an HTTP 429 or 503 answer, within the trial timeout.
+    # Retry-After is honoured when it fits in the time left.
+    retries: int = Field(default=0, ge=0, le=5)
+
+
+class CommandTarget(_Strict):
+    """Run a local program per trial: case input as JSON on stdin, answer on stdout.
+
+    Only available when the server sets RUNNER_ALLOW_COMMAND_TARGETS=true.
+    Never run through a shell.
+    """
+
+    type: Literal["command"] = "command"
+    argv: list[Annotated[str, Field(min_length=1, max_length=1024)]] = Field(
+        min_length=1, max_length=64
+    )
+    answer_path: str = Field(default="$", max_length=256)
+    # Environment variables passed to the program, besides PATH. Names only.
+    env_from: list[Annotated[str, Field(pattern=SECRET_ENV_PATTERN)]] = Field(
+        default_factory=list, max_length=16
+    )
+
+
+Target = Annotated[HttpTarget | CommandTarget, Field(discriminator="type")]
+
+
+# --- checkers ----------------------------------------------------------------
+
+
+class EqualsChecker(_Strict):
+    """Pass when the value at ``path`` equals ``value`` (JSON equality)."""
+
+    type: Literal["equals"] = "equals"
+    path: str = Field(default="$", max_length=256)
+    value: JsonValue
+
+
+class RegexChecker(_Strict):
+    """Pass when ``pattern`` matches the string at ``path`` (search, not fullmatch)."""
+
+    type: Literal["regex"] = "regex"
+    path: str = Field(default="$", max_length=256)
+    pattern: str = Field(min_length=1, max_length=1024)
+    fullmatch: bool = False
+    ignore_case: bool = False
+
+
+class JsonSchemaChecker(_Strict):
+    """Pass when the value at ``path`` is valid against ``json_schema``.
+
+    Remote references are never fetched.
+    """
+
+    type: Literal["json_schema"] = "json_schema"
+    path: str = Field(default="$", max_length=256)
+    json_schema: Annotated[dict[str, Any], AfterValidator(_check_depth)]
+
+
+class HttpChecker(_Strict):
+    """POST {case_id, trial, input, output} to ``url``; it answers {"pass": true|false}."""
+
+    type: Literal["http"] = "http"
+    url: str = Field(min_length=1, max_length=2048)
+    headers_from_env: dict[
+        Annotated[str, Field(pattern=HEADER_NAME_PATTERN)],
+        Annotated[str, Field(pattern=SECRET_ENV_PATTERN)],
+    ] = Field(default_factory=dict, max_length=16)
+    bearer_token_env: Annotated[str, Field(pattern=SECRET_ENV_PATTERN)] | None = None
+
+
+Checker = Annotated[
+    EqualsChecker | RegexChecker | JsonSchemaChecker | HttpChecker,
+    Field(discriminator="type"),
+]
+
+
+# --- gate --------------------------------------------------------------------
+
+
+class Threshold(_Strict):
+    """One gate condition: ``metric`` (at ``k`` where needed) must be at least ``min``.
+
+    pass_rate_lower is the lower bound of the 95% Wilson interval on the trial
+    success rate: a stricter gate that accounts for few trials.
+    """
+
+    metric: Literal["pass_at_k", "pass_hat_k", "pass_rate", "pass_rate_lower"]
+    k: int | None = Field(default=None, ge=1, le=MAX_SCORE_K)
+    min: float = Field(ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _k_matches_metric(self) -> Threshold:
+        needs_k = self.metric in ("pass_at_k", "pass_hat_k")
+        if needs_k and self.k is None:
+            raise ValueError(f"{self.metric} needs k")
+        if not needs_k and self.k is not None:
+            raise ValueError(f"{self.metric} takes no k")
+        return self
+
+
+class Gate(_Strict):
+    """Thresholds applied to the mean over cases (scope=mean) or to every case.
+
+    A metric without a value fails its threshold. With scope=mean, a k metric
+    also fails when the mean does not cover every case, and the pass rate fails
+    when a case has no counted trial. With error_policy=exclude, a case with
+    more than ``max_excluded_per_case`` errored or timed-out trials fails the
+    gate (ADK's ``max_crashed_runs`` rule, default 0).
+    """
+
+    scope: Literal["mean", "every_case"] = "mean"
+    thresholds: list[Threshold] = Field(min_length=1, max_length=32)
+    max_excluded_per_case: int = Field(default=0, ge=0, le=MAX_TRIALS_PER_RUN)
+
+    @model_validator(mode="after")
+    def _lower_bound_per_case(self) -> Gate:
+        if self.scope == "mean" and any(t.metric == "pass_rate_lower" for t in self.thresholds):
+            # A pooled interval assumes every trial of every case is drawn from
+            # one rate, which is false when cases differ; it would be too narrow.
+            raise ValueError("pass_rate_lower needs scope every_case")
+        return self
+
+
+# --- run spec ----------------------------------------------------------------
+
+
+class Case(_Strict):
+    id: str = Field(pattern=CASE_ID_PATTERN)
+    # Sent as the JSON body (HTTP target) or as JSON on stdin (command target).
+    input: JsonValue
+    # Overrides the run-level checker for this case.
+    checker: Checker | None = None
+
+
+def _check_k_list(k: list[int]) -> list[int]:
+    if len(set(k)) != len(k):
+        raise ValueError("k values must be unique")
+    return sorted(k)
+
+
+class RunSpec(_Strict):
+    name: str = Field(default="run", min_length=1, max_length=128)
+    target: Target
+    checker: Checker | None = None
+    cases: list[Case] = Field(min_length=1, max_length=MAX_CASES)
+    n: int = Field(ge=1, le=MAX_N)
+    k: list[Annotated[int, Field(ge=1, le=MAX_N)]] = Field(min_length=1, max_length=16)
+    parallelism: int = Field(default=4, ge=1, le=MAX_PARALLELISM)
+    timeout_s: float = Field(default=30.0, gt=0, le=MAX_TIMEOUT_S)
+    error_policy: ErrorPolicy = ErrorPolicy.FAIL
+    gate: Gate | None = None
+
+    @field_validator("k")
+    @classmethod
+    def _sort_k(cls, k: list[int]) -> list[int]:
+        return _check_k_list(k)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> RunSpec:
+        if max(self.k) > self.n:
+            # Checked before any trial runs, so a typo costs nothing.
+            raise ValueError(f"every k must be at most n ({self.n})")
+        ids = [case.id for case in self.cases]
+        if len(set(ids)) != len(ids):
+            raise ValueError("case ids must be unique")
+        if self.checker is None and any(case.checker is None for case in self.cases):
+            raise ValueError("set a run-level checker or a checker on every case")
+        if len(self.cases) * self.n > MAX_TRIALS_PER_RUN:
+            raise ValueError(f"cases x n must be at most {MAX_TRIALS_PER_RUN}")
+        if self.gate is not None:
+            for threshold in self.gate.thresholds:
+                if threshold.k is not None and threshold.k not in self.k:
+                    raise ValueError(f"gate uses k={threshold.k}, which is not in k")
+                if threshold.metric == "pass_rate_lower":
+                    # Best case: every trial passes; the Wilson lower bound is n / (n + z^2).
+                    best = self.n / (self.n + _Z95 * _Z95)
+                    if best < threshold.min:
+                        need = math.ceil(threshold.min * _Z95 * _Z95 / (1 - threshold.min))
+                        raise ValueError(
+                            f"pass_rate_lower >= {threshold.min} cannot pass with n={self.n} "
+                            f"(best {best:.3f}); it needs n >= {need}"
+                            if threshold.min < 1
+                            else "pass_rate_lower >= 1 can never pass"
+                        )
+        return self
+
+
+# --- score request (imported success matrix) -----------------------------------
+
+# One trial per letter: P passed, F failed, E errored, T timed out.
+# A list may also hold booleans (true = passed) or the outcome names.
+MatrixRow = str | list[bool | str]
+
+
+class ScoreRequest(_Strict):
+    matrix: dict[Annotated[str, Field(pattern=CASE_ID_PATTERN)], MatrixRow] = Field(
+        min_length=1, max_length=MAX_CASES * 4
+    )
+    k: list[Annotated[int, Field(ge=1, le=MAX_SCORE_K)]] = Field(min_length=1, max_length=16)
+    error_policy: ErrorPolicy = ErrorPolicy.FAIL
+    gate: Gate | None = None
+
+    @field_validator("k")
+    @classmethod
+    def _sort_k(cls, k: list[int]) -> list[int]:
+        return _check_k_list(k)
+
+    @model_validator(mode="after")
+    def _gate_k_in_k(self) -> ScoreRequest:
+        if self.gate is not None:
+            for threshold in self.gate.thresholds:
+                if threshold.k is not None and threshold.k not in self.k:
+                    raise ValueError(f"gate uses k={threshold.k}, which is not in k")
+        return self
+
+
+# --- results -----------------------------------------------------------------
+
+
+class Counts(_Strict):
+    trials: int
+    passed: int
+    failed: int
+    errored: int
+    timed_out: int
+    # Trials that enter n under the error policy.
+    counted: int
+
+
+class Interval(_Strict):
+    low: float
+    high: float
+
+
+class CaseMetrics(_Strict):
+    case_id: str
+    counts: Counts
+    pass_rate: float | None
+    ci95: Interval | None
+    # Keyed by k as a string (JSON object keys). None when counted < k.
+    pass_at_k: dict[str, float | None]
+    pass_hat_k: dict[str, float | None]
+
+
+class OverallMetrics(_Strict):
+    counts: Counts
+    # Mean of the per-case pass rates over the cases with at least one counted
+    # trial. Equal to the mean pass@1 and pass^1, as in the article and ADK.
+    pass_rate: float | None
+    # Counted passes over counted trials of all cases, with its Wilson interval.
+    # Assumes one rate for all trials; descriptive only, not used by the gate.
+    pooled_pass_rate: float | None
+    ci95: Interval | None
+    # Cases with at least one counted trial.
+    cases_with_trials: int
+    # Mean over the cases that have a value for that k.
+    pass_at_k: dict[str, float | None]
+    pass_hat_k: dict[str, float | None]
+    # Number of cases the mean for that k covers.
+    cases_covered: dict[str, int]
+    cases: int
+
+
+class ThresholdResult(_Strict):
+    metric: str
+    k: int | None
+    min: float
+    # Case id, or None for the mean.
+    case_id: str | None
+    value: float | None
+    ok: bool
+    # Why a check failed when the value alone does not say it.
+    reason: str | None = None
+
+
+class GateResult(_Strict):
+    result: Literal["pass", "fail"]
+    scope: Literal["mean", "every_case"]
+    checks: list[ThresholdResult]
+
+
+class ScoreResult(_Strict):
+    error_policy: ErrorPolicy
+    k: list[int]
+    cases: list[CaseMetrics]
+    overall: OverallMetrics
+    gate: GateResult | None
+
+
+class TrialView(_Strict):
+    case_id: str
+    trial: int
+    outcome: Outcome
+    detail: str | None
+    duration_ms: int | None
+
+
+class RunCreated(_Strict):
+    id: str
+    status: RunStatus
+
+
+class RunSummary(_Strict):
+    """One entry of GET /runs."""
+
+    id: str
+    name: str
+    status: RunStatus
+    created_at: str
+    # "pass" or "fail" for a completed run with a gate; None otherwise.
+    gate: Literal["pass", "fail"] | None
+
+
+class RunView(_Strict):
+    id: str
+    name: str
+    status: RunStatus
+    created_at: str
+    updated_at: str
+    error: str | None
+    trials_total: int
+    trials_done: int
+    # Present once at least one trial has finished; final when status is terminal.
+    score: ScoreResult | None
+    # "pass" or "fail" only for a completed run with a gate; None otherwise.
+    gate: Literal["pass", "fail"] | None

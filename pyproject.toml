@@ -1,0 +1,74 @@
+[project]
+name = "agent-reliability-runner"
+dynamic = ["version"]
+description = "Run an agent task n times and report pass@k and pass^k with Wilson intervals, JUnit output and a CI gate."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Sritharan K" }]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "httpx>=0.28,<0.30",
+    "httpcore>=1.0.7,<2",
+    "pydantic>=2.9",
+    "jsonpath-ng>=1.7",
+    "jsonschema>=4.23",
+    "regex>=2024.11.6",
+]
+
+[project.urls]
+Homepage = "https://github.com/GenAIFigure/agent-reliability-runner"
+Source = "https://github.com/GenAIFigure/agent-reliability-runner"
+Issues = "https://github.com/GenAIFigure/agent-reliability-runner/issues"
+
+[project.scripts]
+reliability-runner = "reliability_runner.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "respx>=0.22",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "types-jsonschema>=4.23",
+    "types-regex>=2024.11.6",
+]
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/reliability_runner/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/reliability_runner"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S105", "S106", "S108", "S311", "S603", "S607"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+files = ["src"]
+
+[[tool.mypy.overrides]]
+module = ["jsonpath_ng", "jsonpath_ng.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-ra"
