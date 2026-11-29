@@ -140,3 +140,24 @@ def test_parse_matrix_names_the_bad_case() -> None:
     req = ScoreRequest(matrix={"good": "PP", "bad": "PQ"}, k=[1])
     with pytest.raises(ValueError, match="case bad: invalid letter 'Q'"):
         parse_matrix(req)
+
+
+# Review finding 13: a JSON number in a list row must not become a boolean.
+NUMERIC_ROW_REQUEST = {
+    "matrix": {"a": [1]},
+    "k": [1],
+    "gate": {"thresholds": [{"metric": "pass_rate", "min": 1}]},
+}
+
+
+@pytest.mark.parametrize("entry", [1, 0, 1.0, "1", "true", "yes"])
+def test_score_request_refuses_non_boolean_list_entries(entry: object) -> None:
+    request = {**NUMERIC_ROW_REQUEST, "matrix": {"a": [entry]}}
+    # Numbers fail model validation (StrictBool); strings fail as unknown outcome names.
+    with pytest.raises(ValueError):
+        score_request(ScoreRequest.model_validate(request))
+
+
+def test_score_request_from_json_keeps_booleans() -> None:
+    req = ScoreRequest.model_validate_json('{"matrix": {"a": [true, false]}, "k": [1]}')
+    assert parse_matrix(req) == {"a": [P, F]}

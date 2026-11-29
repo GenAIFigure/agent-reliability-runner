@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import socket
@@ -37,15 +38,20 @@ CASE = Case(id="cancel_order", input={"task": "cancel order 42"})
 POOL: EvalPool
 
 
-def local_settings(**kw: Any) -> Settings:
+def local_settings(server: Any = None, **kw: Any) -> Settings:
+    """Settings for the local test server. With ``server`` both secrets are bound
+    to its origin (127.0.0.1 on its port) and may go over its cleartext http."""
+    hosts = f"127.0.0.1:{server.port}" if server is not None else "127.0.0.1"
     environ = {
         "RUNNER_SECRET_KEY": SECRET,
-        "RUNNER_SECRET_KEY_HOSTS": "127.0.0.1",
+        "RUNNER_SECRET_KEY_HOSTS": hosts,
         "RUNNER_SECRET_TOKEN": TOKEN,
-        "RUNNER_SECRET_TOKEN_HOSTS": "127.0.0.1",
+        "RUNNER_SECRET_TOKEN_HOSTS": hosts,
         "PATH": os.defpath,
     }
     environ.update(kw.pop("environ", {}))
+    if server is not None:
+        kw.setdefault("allow_http_secrets", True)
     return Settings(allow_private_networks=True, environ=environ, **kw)
 
 
@@ -98,7 +104,7 @@ async def test_http_target_returns_answer_and_sends_headers(
         headers_from_env={"X-Api-Key": "RUNNER_SECRET_KEY"},
         bearer_token_env="RUNNER_SECRET_TOKEN",
     )
-    answer = await call(target, CASE, 3, local_settings(), client, 5)
+    answer = await call(target, CASE, 3, local_settings(http_server), client, 5)
     assert answer == "cancel order 42"
     seen = http_server.requests[0]
     assert seen.body == {"task": "cancel order 42"}
@@ -166,7 +172,7 @@ async def test_http_failures_are_errored_without_secrets(
         headers_from_env={"X-Api-Key": "RUNNER_SECRET_KEY"},
         bearer_token_env="RUNNER_SECRET_TOKEN",
     )
-    failure = await fail(target, local_settings(max_response_bytes=2048), client)
+    failure = await fail(target, local_settings(http_server, max_response_bytes=2048), client)
     assert failure.outcome is Outcome.ERRORED
     assert expected in failure.detail
     for text in (failure.detail, str(failure), repr(failure)):
@@ -453,8 +459,15 @@ async def test_secret_bound_to_the_host_is_sent(
         answer_path="$.headers.authorization",
         bearer_token_env="RUNNER_SECRET_TOKEN",
     )
-    await validate(target, local_settings())
-    assert await call(target, CASE, 0, local_settings(), client, 5) == f"Bearer {TOKEN}"
+    await validate(target, local_settings(http_server))
+    assert await call(target, CASE, 0, local_settings(http_server), client, 5) == f"Bearer {TOKEN}"
+    # Bound to the origin, but cleartext http needs RUNNER_ALLOW_HTTP_SECRETS.
+    strict = local_settings(http_server, allow_http_secrets=False)
+    with pytest.raises(ValueError, match="RUNNER_SECRET_TOKEN is only sent over https"):
+        await validate(target, strict)
+    failure = await fail(target, strict, client)
+    assert "RUNNER_SECRET_TOKEN is only sent over https" in failure.detail
+    assert len(http_server.requests) == 1
 
 
 @pytest.mark.parametrize(
@@ -508,8 +521,8 @@ async def test_plain_headers_are_sent_as_given(http_server: Any, client: httpx.A
         headers={"X-Tenant": "acme", "Accept-Language": "nl-BE"},
         headers_from_env={"X-Api-Key": "RUNNER_SECRET_KEY"},
     )
-    await validate(target, local_settings())
-    headers = await call(target, CASE, 0, local_settings(), client, 5)
+    await validate(target, local_settings(http_server))
+    headers = await call(target, CASE, 0, local_settings(http_server), client, 5)
     assert headers["x-tenant"] == "acme"
     assert headers["accept-language"] == "nl-BE"
     assert headers["x-api-key"] == SECRET
@@ -704,3 +717,49 @@ async def test_background_child_is_gone_after_a_normal_exit(client: httpx.AsyncC
     pid = await call(target, CASE, 0, command_settings(), client, 10)
     assert isinstance(pid, int)
     assert _wait_gone(pid)
+
+
+# --- review round 2: secrets bound to origins (F6) ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://agent.example.com:8443/run",  # another service port on the bound host
+        "http://agent.example.com/run",  # cleartext
+        "http://agent.example.com:443/run",  # cleartext on the bound port
+    ],
+)
+async def test_submit_refuses_a_secret_outside_its_bound_origin(url: str) -> None:
+    settings = Settings(
+        environ={"RUNNER_SECRET_NEW": "value-1234", "RUNNER_SECRET_NEW_HOSTS": "agent.example.com"}
+    )
+    with pytest.raises(ValueError, match="RUNNER_SECRET_NEW") as info:
+        await validate(HttpTarget(url=url, bearer_token_env="RUNNER_SECRET_NEW"), settings)
+    assert "value-1234" not in str(info.value)
+
+
+async def test_secret_bound_to_the_host_only_is_not_sent_to_another_port_or_over_http(
+    http_server: Any, client: httpx.AsyncClient
+) -> None:
+    # "127.0.0.1" alone means https on 443, not this cleartext test server.
+    settings = local_settings(environ={"RUNNER_SECRET_TOKEN_HOSTS": "127.0.0.1"})
+    target = HttpTarget(url=f"{http_server.base}/echo", bearer_token_env="RUNNER_SECRET_TOKEN")
+    failure = await fail(target, settings, client)
+    assert failure.outcome is Outcome.ERRORED
+    assert "RUNNER_SECRET_TOKEN is not bound" in failure.detail
+    assert http_server.requests == []
+
+
+# --- review finding N2: the answer_path lookup of a trial waits for a free worker ----------
+
+
+async def test_answer_path_waits_for_a_busy_pool(client: httpx.AsyncClient) -> None:
+    burn = {"pattern": r"^(a|aa)+$", "text": "a" * 60 + "b"}
+    target = program("print('{\"answer\": 7}')", answer_path="$.answer")
+    async with EvalPool(1, 1.0, wait_timeout_s=0.2) as pool:
+        busy = asyncio.create_task(pool.run("regex_match", burn))
+        await asyncio.sleep(0.2)
+        answer = await call_target(target, CASE, 0, command_settings(), client, 10, pool=pool)
+        await asyncio.gather(busy, return_exceptions=True)
+    assert answer == 7

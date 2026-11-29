@@ -46,7 +46,7 @@ from reliability_runner.netguard import (
     post_json_limited,
     secret_headers,
     secret_value,
-    url_host,
+    url_endpoint,
 )
 
 _READ_CHUNK = 65_536
@@ -88,19 +88,18 @@ async def validate_target_for_submit(target: Target, settings: Settings, *, pool
     """Reject a target this server will not run. Raises ValueError.
 
     HTTP targets: URL shape, header names and values, and every referenced
-    RUNNER_SECRET_* must be set, non-empty and bound to the URL host through
-    RUNNER_SECRET_<NAME>_HOSTS. Command targets: enabled, allowlisted, and
-    every env_from variable set. The answer_path is checked in ``pool``.
+    RUNNER_SECRET_* must be set, non-empty and bound to the URL origin
+    (RUNNER_SECRET_<NAME>_HOSTS lists its host and port, and the scheme is
+    https unless RUNNER_ALLOW_HTTP_SECRETS). Command targets: enabled,
+    allowlisted, and every env_from variable set. The answer_path is checked
+    in ``pool``.
     """
     if isinstance(target, HttpTarget):
         check_url_shape(target.url, settings.allow_private_networks)
         has_bearer = target.bearer_token_env is not None
         check_header_names(target.headers_from_env, has_bearer)
         check_plain_headers(target.headers, target.headers_from_env, has_bearer)
-        names = list(target.headers_from_env.values())
-        if target.bearer_token_env is not None:
-            names.append(target.bearer_token_env)
-        check_secrets_for_submit(names, settings, url_host(target.url))
+        check_secrets_for_submit(secret_names(target), settings, url_endpoint(target.url))
     else:
         _check_command_allowed(target, settings)
         check_secrets_for_submit(target.env_from, settings, None)
@@ -110,6 +109,16 @@ async def validate_target_for_submit(target: Target, settings: Settings, *, pool
         raise ValueError(f"answer_path could not be checked: {exc}") from None
     except ValueError as exc:
         raise ValueError(f"answer_path: {exc}") from None
+
+
+def secret_names(target: Target) -> list[str]:
+    """RUNNER_SECRET_* variables ``target`` uses: HTTP headers or a program's env_from."""
+    if isinstance(target, HttpTarget):
+        names = list(target.headers_from_env.values())
+        if target.bearer_token_env is not None:
+            names.append(target.bearer_token_env)
+        return list(dict.fromkeys(names))
+    return list(dict.fromkeys(target.env_from))
 
 
 def _check_command_allowed(target: CommandTarget, settings: Settings) -> None:
@@ -151,8 +160,12 @@ async def call_target(
     if is_root(target.answer_path):
         return document
     try:
+        # Unbounded wait for a free worker: the run time limit and
+        # cancellation bound a trial (see EvalPool.run).
         found, answer = await pool.run(
-            "jsonpath_extract", {"path": target.answer_path, "document": document}
+            "jsonpath_extract",
+            {"path": target.answer_path, "document": document},
+            bounded=False,
         )
     except TooManyMatches:
         raise _errored("answer_path matched too many values") from None
@@ -211,7 +224,10 @@ async def _call_http(
         headers = dict(target.headers)
         headers.update(
             secret_headers(
-                target.headers_from_env, target.bearer_token_env, settings, url_host(target.url)
+                target.headers_from_env,
+                target.bearer_token_env,
+                settings,
+                url_endpoint(target.url),
             )
         )
     except (SecretError, GuardError) as exc:
@@ -267,7 +283,11 @@ def _command_env(
 
 def _kill_group(process: asyncio.subprocess.Process) -> None:
     # start_new_session=True makes the program a process group leader, so the
-    # group id equals its pid and the kill reaches every child it started.
+    # group id equals its pid and the kill reaches every descendant that is
+    # still in that group. It does not reach a descendant that left the group
+    # (setsid, setpgid, a daemonizing double fork): that one can outlive the
+    # trial. Only an OS containment boundary (cgroup, container, job object)
+    # would close that gap; the runner does not set one up.
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(process.pid, signal.SIGKILL)
     with contextlib.suppress(ProcessLookupError):
@@ -355,15 +375,19 @@ async def _call_command(target: CommandTarget, case: Case, trial: int, settings:
 
     try:
         try:
+            # Reads to EOF: a background child that keeps the inherited stdout
+            # open keeps the read going after the program itself exited, so
+            # such a trial ends as timed out, not with the program's answer.
             output = await _read_limited(process, data, limit)
         except _OutputTooLarge:
             raise _errored(f"output larger than {limit} bytes") from None
         returncode = await process.wait()
     finally:
         # Always kill the whole process group, also after a normal exit, so a
-        # background child of the program does not outlive the trial. After
-        # a normal exit the group id stays reserved while any member lives,
-        # so the signal cannot reach an unrelated process.
+        # background child of the program that stayed in the group does not
+        # outlive the trial (see _kill_group for what this does not reach).
+        # After a normal exit the group id stays reserved while any member
+        # lives, so the signal cannot reach an unrelated process.
         _kill_group(process)
         if process.returncode is None:
             await _reap(process)

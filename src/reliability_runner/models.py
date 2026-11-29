@@ -11,7 +11,15 @@ from enum import StrEnum
 from statistics import NormalDist
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    field_validator,
+    model_validator,
+)
 
 # Hard limits on what one run may ask for. The server can lower some of them
 # through environment variables (see config.py), never raise them.
@@ -23,6 +31,36 @@ MAX_TIMEOUT_S = 600.0
 # Largest k accepted by POST /score, where n comes from an imported matrix.
 MAX_SCORE_K = 1000
 _Z95 = NormalDist().inv_cdf(0.975)
+# Absorbs float rounding at a gate boundary, so 4/10 = 0.4 meets min 0.4. The
+# gate (gate.py) and the run spec reachability check below use the same value.
+GATE_TOLERANCE = 1e-12
+
+
+def best_lower_bound(n: int) -> float:
+    """Wilson lower bound when all of n trials pass: n / (n + z^2), below 1 for every n."""
+    return n / (n + _Z95 * _Z95)
+
+
+def lower_bound_reachable(n: int, minimum: float) -> bool:
+    """Whether n passing trials meet a pass_rate_lower threshold, by the gate's own rule."""
+    return best_lower_bound(n) >= minimum - GATE_TOLERANCE
+
+
+def trials_needed_for_lower_bound(minimum: float) -> int | None:
+    """Smallest n for which pass_rate_lower >= minimum can pass; None when no n can.
+
+    Starts from the closed form n >= min z^2 / (1 - min) and corrects it by the
+    same comparison the gate uses, so the n named in a message is accepted.
+    """
+    if minimum >= 1 - GATE_TOLERANCE:
+        return None
+    need = max(1, math.ceil(minimum * _Z95 * _Z95 / (1 - minimum)))
+    while need > 1 and lower_bound_reachable(need - 1, minimum):
+        need -= 1
+    while not lower_bound_reachable(need, minimum):
+        need += 1
+    return need
+
 
 CASE_ID_PATTERN = r"^[A-Za-z0-9_.:\-]{1,128}$"
 # Secrets are passed by environment variable name only, and only names with
@@ -236,8 +274,8 @@ class Gate(_Strict):
     @model_validator(mode="after")
     def _lower_bound_per_case(self) -> Gate:
         if self.scope == "mean" and any(t.metric == "pass_rate_lower" for t in self.thresholds):
-            # A pooled interval assumes every trial of every case is drawn from
-            # one rate, which is false when cases differ; it would be too narrow.
+            # The pooled interval assumes every trial of every case is drawn
+            # from one rate; when cases differ its coverage is not guaranteed.
             raise ValueError("pass_rate_lower needs scope every_case")
         return self
 
@@ -293,15 +331,17 @@ class RunSpec(_Strict):
                 if threshold.k is not None and threshold.k not in self.k:
                     raise ValueError(f"gate uses k={threshold.k}, which is not in k")
                 if threshold.metric == "pass_rate_lower":
-                    # Best case: every trial passes; the Wilson lower bound is n / (n + z^2).
-                    best = self.n / (self.n + _Z95 * _Z95)
-                    if best < threshold.min:
-                        need = math.ceil(threshold.min * _Z95 * _Z95 / (1 - threshold.min))
+                    # Best case: every trial passes; the Wilson lower bound is
+                    # n / (n + z^2), which is below 1 for every n, so min 1 is
+                    # refused first, without the closed form that divides by 1 - min.
+                    need = trials_needed_for_lower_bound(threshold.min)
+                    if need is None:
+                        raise ValueError("pass_rate_lower >= 1 can never pass")
+                    if not lower_bound_reachable(self.n, threshold.min):
+                        best = best_lower_bound(self.n)
                         raise ValueError(
                             f"pass_rate_lower >= {threshold.min} cannot pass with n={self.n} "
                             f"(best {best:.3f}); it needs n >= {need}"
-                            if threshold.min < 1
-                            else "pass_rate_lower >= 1 can never pass"
                         )
         return self
 
@@ -309,8 +349,10 @@ class RunSpec(_Strict):
 # --- score request (imported success matrix) -----------------------------------
 
 # One trial per letter: P passed, F failed, E errored, T timed out.
-# A list may also hold booleans (true = passed) or the outcome names.
-MatrixRow = str | list[bool | str]
+# A list may also hold booleans (true = passed) or the outcome names. The
+# booleans are strict: a JSON number such as an exit code 1 is refused instead
+# of being read as true.
+MatrixRow = str | list[StrictBool | str]
 
 
 class ScoreRequest(_Strict):

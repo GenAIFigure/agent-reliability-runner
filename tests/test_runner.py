@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -10,9 +12,9 @@ import pytest
 from servers import make_settings, runner, spec_for, stub, wait_status
 
 from reliability_runner import runner as runner_module
-from reliability_runner.models import Case, RunSpec, RunStatus
-from reliability_runner.runner import NO_ANSWER_ERROR, stored_detail
-from reliability_runner.store import INTERRUPTED_ERROR, Store, utc_now
+from reliability_runner.models import Case, Outcome, RunSpec, RunStatus, TrialView
+from reliability_runner.runner import NO_ANSWER_ERROR, build_junit, stored_detail
+from reliability_runner.store import INTERRUPTED_ERROR, RunRow, Store, utc_now
 from reliability_runner.stub_agent import is_error, succeeds
 
 TERMINAL = {"completed", "cancelled", "failed"}
@@ -306,3 +308,108 @@ async def test_shutdown_leaves_running_run_for_recovery(tmp_path: Path) -> None:
             view = (await client.get(f"/runs/{run_id}")).json()
     assert view["status"] == "failed"
     assert view["error"] == INTERRUPTED_ERROR
+
+
+# --- review finding 12: JUnit of a failed or cancelled run ------------------------------
+
+
+def _row_with(status: RunStatus, error: str | None) -> tuple[RunRow, list[TrialView]]:
+    spec = RunSpec.model_validate(
+        spec_for("http://127.0.0.1:9/agent", n=1, k=[1], gate=None)
+        | {"gate": {"thresholds": [{"metric": "pass_rate", "min": 0.5}]}}
+    )
+    now = utc_now()
+    row = RunRow(
+        id="r1",
+        name="nightly",
+        spec_json=spec.model_dump_json(),
+        status=status,
+        created_at=now,
+        updated_at=now,
+        error=error,
+        trials_total=len(spec.cases),
+    )
+    trials = [
+        TrialView(case_id=case.id, trial=0, outcome=Outcome.PASSED, detail=None, duration_ms=5)
+        for case in spec.cases
+    ]
+    return row, trials
+
+
+@pytest.mark.parametrize("layout", ["cases", "trials"])
+@pytest.mark.parametrize(
+    ("status", "error", "kind"),
+    [
+        (RunStatus.FAILED, runner_module.RUN_TIME_ERROR, "failed"),
+        (RunStatus.FAILED, NO_ANSWER_ERROR, "failed"),
+        (RunStatus.FAILED, INTERRUPTED_ERROR, "failed"),
+        (RunStatus.CANCELLED, None, "cancelled"),
+    ],
+)
+def test_junit_of_failed_or_cancelled_run_is_not_green(
+    status: RunStatus, error: str | None, kind: str, layout: runner_module.JunitLayout
+) -> None:
+    row, trials = _row_with(status, error)
+    root = ET.fromstring(build_junit(row, trials, layout))  # noqa: S314 (own serializer)
+    assert int(root.attrib["errors"]) >= 1, ET.tostring(root).decode()
+    run_errors = root.findall("./testsuite[@name='(run)']/testcase/error")
+    assert len(run_errors) == 1
+    assert run_errors[0].attrib["type"] == kind
+    message = run_errors[0].attrib["message"]
+    assert message.startswith(f"run {kind}")
+    if error is not None:
+        assert error in message
+
+
+def test_junit_of_completed_run_has_no_run_error() -> None:
+    row, trials = _row_with(RunStatus.COMPLETED, None)
+    root = ET.fromstring(build_junit(row, trials))  # noqa: S314 (own serializer)
+    assert root.attrib["errors"] == "0"
+    assert root.find("./testsuite[@name='(run)']") is None
+
+
+# --- review finding 15: a cancel accepted during finalisation -----------------------------
+
+
+async def test_cancel_during_final_scoring_ends_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    real_gate_of = runner_module._gate_of
+
+    def paused_gate_of(spec: RunSpec, trials: Any) -> Any:
+        # Runs in a worker thread (asyncio.to_thread): hold the final scoring.
+        entered.set()
+        release.wait(10)
+        return real_gate_of(spec, trials)
+
+    monkeypatch.setattr(runner_module, "_gate_of", paused_gate_of)
+    gate = {"scope": "mean", "thresholds": [{"metric": "pass_rate", "min": 0.0}]}
+    with stub(seed=2026) as url:
+        async with runner(make_settings(tmp_path)) as client:
+            spec = spec_for(url, n=1, k=[1], gate=gate)
+            run_id = (await client.post("/runs", json=spec)).json()["id"]
+            assert await asyncio.to_thread(entered.wait, 10)
+            response = await client.post(f"/runs/{run_id}/cancel")
+            accepted = response.status_code
+            cancelling = response.json()["status"]
+            release.set()
+            view = await wait_status(client, run_id, TERMINAL)
+            again = await client.post(f"/runs/{run_id}/cancel")
+    assert accepted == 202
+    assert cancelling == "cancelling"
+    # The accepted cancel wins: no completed status and no gate verdict.
+    assert view["status"] == "cancelled", view["status"]
+    assert view["gate"] is None
+    assert again.status_code == 409
+
+
+async def test_cancel_after_completion_is_409(tmp_path: Path) -> None:
+    with stub(seed=2026) as url:
+        async with runner(make_settings(tmp_path)) as client:
+            run_id = (await client.post("/runs", json=spec_for(url, n=1, k=[1]))).json()["id"]
+            view = await wait_status(client, run_id, TERMINAL)
+            response = await client.post(f"/runs/{run_id}/cancel")
+    assert view["status"] == "completed"
+    assert response.status_code == 409

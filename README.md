@@ -121,14 +121,15 @@ pooled: rate 0.550, ci95 [0.342, 0.742] over 20 counted trials
 
 ## How a run works
 
-1. `POST /runs` (or `run` in local mode) validates the spec, then checks the target and every checker against the settings: outbound guard, command targets, secrets bound to the target host, header rules, JSONPath rules, and every regex and JSON Schema compiled in the evaluation workers. Anything wrong is a 422 (exit 2 in local mode) with a short message, before any trial runs.
-2. The run is queued. At most `RUNNER_MAX_ACTIVE_RUNS` runs execute at once; the others wait in FIFO order. When `RUNNER_MAX_QUEUED_RUNS` runs already wait, `POST /runs` answers 429.
-3. A trial is one call of the target for one case, then the checker. Each run executes at most `parallelism` trials at once, and at most `RUNNER_MAX_CONCURRENCY` trials are in flight across all runs.
-4. Trials are interleaved: trial 0 of every case, then trial 1 of every case, and so on. A partial score therefore covers every case early.
-5. Each trial is recorded with its outcome (`passed`, `failed`, `errored`, `timed_out`), a short detail and its duration. Before it is stored, the detail has every `RUNNER_SECRET_*` value replaced by `[redacted]` and is cut to 200 characters. `GET /runs/{id}` shows a live score over the recorded trials, `GET /runs/{id}/trials` the trials themselves.
-6. When all trials are done the run is `completed` and the gate is evaluated, unless no trial produced an answer: a run whose trials all errored or timed out ends `failed` with the error `no trial produced an answer` and no gate verdict.
+1. `POST /runs` (or `run` in local mode) parses the spec and reserves a place in the queue. When `RUNNER_MAX_QUEUED_RUNS` runs already wait (submissions still being checked count as waiting), `POST /runs` answers 429 at this point, before any pattern or schema of the spec is compiled.
+2. It then checks the target and every checker against the settings: outbound guard, command targets, secrets bound to the target origin and, for an `http` checker, the forwarding rule, header rules, JSONPath rules, and every regex and JSON Schema compiled in the evaluation workers. Anything wrong is a 422 (exit 2 in local mode) with a short message, before any trial runs, and the reserved place is given back, also when the client goes away during the checks.
+3. The run is queued. At most `RUNNER_MAX_ACTIVE_RUNS` runs execute at once; the others wait in FIFO order.
+4. A trial is one call of the target for one case, then the checker. Each run executes at most `parallelism` trials at once, and at most `RUNNER_MAX_CONCURRENCY` trials are in flight across all runs.
+5. Trials are interleaved: trial 0 of every case, then trial 1 of every case, and so on. A partial score therefore covers every case early.
+6. Each trial is recorded with its outcome (`passed`, `failed`, `errored`, `timed_out`), a short detail and its duration. Before it is stored, the detail has every `RUNNER_SECRET_*` value replaced by `[redacted]` and is cut to 200 characters. `GET /runs/{id}` shows a live score over the recorded trials, `GET /runs/{id}/trials` the trials themselves.
+7. When all trials are done the run is `completed` and the gate is evaluated, unless no trial produced an answer: a run whose trials all errored or timed out ends `failed` with the error `no trial produced an answer` and no gate verdict.
 
-States: `queued -> running -> completed | failed`, `queued -> cancelled`, `running -> cancelling -> cancelled`. Cancelling stops new trials and cancels the trials in flight; those are not recorded. The score of a cancelled run covers the recorded trials, and its gate is not evaluated. A run that runs longer than `RUNNER_MAX_RUN_SECONDS` is stopped the same way and ends `failed` with the error `run exceeded RUNNER_MAX_RUN_SECONDS`. Runs left unfinished by a stopped or crashed server are marked `failed` with the error `interrupted by a server restart` when it starts again; they are not resumed.
+States: `queued -> running -> completed | failed`, `queued -> cancelled`, `running -> cancelling -> cancelled`. Cancelling stops new trials and cancels the trials in flight; those are not recorded. The score of a cancelled run covers the recorded trials, and its gate is not evaluated. A cancel answered with 202 always ends the run `cancelled`, also when it arrives while the final score is computed; once a run is `completed`, `failed` or `cancelled`, a cancel answers 409. A run that runs longer than `RUNNER_MAX_RUN_SECONDS` is stopped the same way and ends `failed` with the error `run exceeded RUNNER_MAX_RUN_SECONDS`. Runs left unfinished by a stopped or crashed server are marked `failed` with the error `interrupted by a server restart` when it starts again; they are not resumed.
 
 How a trial ends:
 
@@ -140,6 +141,7 @@ How a trial ends:
 | Target unreachable, blocked, non-2xx, too large, compressed, not JSON | errored | `HTTP status 500`, `HTTP status 429 after 2 retries`, `compressed responses are not accepted`, `response is not valid JSON` |
 | `answer_path` matched nothing or too much | errored | `answer_path matched nothing`, `answer_path matched too many values` |
 | Checker could not decide (evaluation time limit, unresolvable schema `$ref`, bad HTTP checker answer) | errored | `regex evaluation timed out after 2 s`, `checker answer must be an object with a boolean "pass"` |
+| HTTP checker request not sent (forwarding rule, a secret value in the output, size budget) | errored | `checker request not sent: the output contains a configured secret value`, `checker request not sent: the output is larger than 1048576 bytes` |
 | Command target failed | errored | `exit code 1`, `output larger than 1048576 bytes` |
 | Any other exception | errored | the exception class name only |
 
@@ -281,6 +283,22 @@ An invalid row gives 422, for example `{"detail":"case a: invalid letter 'X' at 
 - `cases` (default): one `<testcase name="metrics">` per case, with the outcome of every trial as one letter (`P`, `F`, `E`, `T`) in `<system-out>`. It fails only when a gate check for that case failed (scope `every_case`, or the excluded trials check), so a passing gate gives a report without failures. For the strict quickstart run: `tests="8" failures="6"` (three failing cases and three failing checks).
 - `trials` (`?layout=trials`, `--junit-layout trials`): one `<testcase name="trial-<n>">` per trial, `n` being the trial number, with `time` from its duration. A failed trial has a `<failure>`, an errored or timed out trial an `<error type="errored|timed_out">`, each with the trial detail as message. For the strict quickstart run: `tests="44" failures="21"`.
 
+A run that ended `failed` or `cancelled` has no gate verdict, and in both layouts its report ends with a `<testsuite name="(run)">` holding one `<testcase name="status">` with an `<error type="failed">` or `<error type="cancelled">`; the message is the run status and its error. A CI system that reads only the XML therefore never sees such a run as green, even when every recorded trial passed. The local spec against an address where nothing listens (`run examples/local.json --target-url http://127.0.0.1:9/agent --n 5 --junit report.xml`, exit 2):
+
+```xml
+<testsuites name="local" tests="5" failures="0" errors="1" skipped="0">
+  ...
+  <testsuite name="(run)" tests="1" failures="0" errors="1" skipped="0">
+    <properties>
+      <property name="status" value="failed" />
+    </properties>
+    <testcase name="status" classname="(run)">
+      <error type="failed" message="run failed: no trial produced an answer" />
+    </testcase>
+  </testsuite>
+</testsuites>
+```
+
 `score --junit` has the same layouts; with `trials` it has no durations, so `time` is left out.
 
 ## Run spec
@@ -328,11 +346,18 @@ HTTP (`"type": "http"`): the case `input` is POSTed as the JSON body to `url`. T
 
 - `headers_from_env`: header name to environment variable name, for example `{"X-Api-Key": "RUNNER_SECRET_AGENT_KEY"}`. Up to 16. Only `RUNNER_SECRET_*` names are accepted, and headers that the runner sets or that change request framing (`Host`, `Content-Length`, `Content-Type`, `Transfer-Encoding`, `Connection`, `Upgrade`, `TE`, `Trailer`, `Keep-Alive`, `Accept-Encoding`, `Proxy-*`, `X-Reliability-Case`, `X-Reliability-Trial`) are refused, as is an `Authorization` header together with `bearer_token_env`.
 - `bearer_token_env`: a `RUNNER_SECRET_*` name; sent as `Authorization: Bearer <value>`.
-- Secrets are bound to hosts. A secret is sent only to a host listed in `RUNNER_SECRET_<NAME>_HOSTS` (comma-separated, compared without port, case-insensitive), for example `RUNNER_SECRET_AGENT_KEY_HOSTS=agent.example.com`. A spec that names a secret that is unset, empty or not bound to the URL host is refused with 422 at submit; the message names the variable, never its value. A run spec therefore cannot send a server secret to a URL of its choice.
+- Secrets are bound to origins. A secret is sent only to an origin listed in `RUNNER_SECRET_<NAME>_HOSTS`, a comma-separated list where `host` means https on port 443 and `host:port` means that port (IPv6 as `[2001:db8::1]` or `[2001:db8::1]:9443`); hosts are compared case-insensitively without a trailing dot, and the port must match. A host name with non-ASCII characters is compared in the Unicode form that the URL parser reports, also for a URL written in punycode: list `bücher.example`, since the entry `xn--bcher-kva.example` never matches that host. A mismatch fails closed: the secret is not sent and the spec is refused. For example `RUNNER_SECRET_AGENT_KEY_HOSTS=agent.example.com` covers `https://agent.example.com/` but neither `https://agent.example.com:8443/` nor `http://agent.example.com/`. A request that carries a secret over cleartext `http` is refused even when its host and port are listed, unless `RUNNER_ALLOW_HTTP_SECRETS=true`; cleartext then needs an explicit `host:port` entry such as `127.0.0.1:8000`. An invalid entry stops the server at startup. A spec that names a secret that is unset, empty or not bound to the URL origin is refused with 422 at submit, and a request that is not allowed at run time is an errored trial; the message names the variable, never its value:
+
+  ```text
+  environment variable RUNNER_SECRET_AGENT_KEY is not bound to this host and port (agent.example.com:8443; list it in RUNNER_SECRET_AGENT_KEY_HOSTS as host for port 443 or host:port)
+  environment variable RUNNER_SECRET_AGENT_KEY is only sent over https (RUNNER_ALLOW_HTTP_SECRETS=true allows http)
+  ```
+
+  A run spec therefore cannot send a server secret to a URL of its choice, nor over a transport or port the operator did not list.
 - `headers`: plain, non-secret headers sent as given, for example `{"X-Tenant": "demo"}`. Up to 16, values up to 1024 characters. They are stored with the spec and returned by the API, so never put a secret here. The same name rules apply, and a header may not appear in both `headers` and `headers_from_env`.
 - `retries` (0 to 5, default 0): extra attempts after an HTTP 429 or 503 answer. A `Retry-After` header (seconds or an HTTP date) is honoured when it fits in the time left of `timeout_s`; otherwise the pause is 0.5 s, 1 s, 2 s and so on, if that fits. The last answer decides the trial; no other status is retried.
 
-Command (`"type": "command"`): runs `argv` without a shell, writes the case input as JSON to stdin and reads the answer from stdout (parsed as JSON, otherwise the stripped text; HTTP answers must be JSON). Only available when the server sets `RUNNER_ALLOW_COMMAND_TARGETS=true`; `RUNNER_COMMAND_ALLOWLIST` restricts `argv[0]`. The program gets a clean environment: `PATH`, the `RUNNER_SECRET_*` variables named in `env_from` (each must be set, or the spec is refused with 422), `RELIABILITY_CASE` and `RELIABILITY_TRIAL`. Stderr is discarded, a non-zero exit is an errored trial, and the whole process group is killed when the trial ends, also after a normal exit, so background children do not survive it.
+Command (`"type": "command"`): runs `argv` without a shell, writes the case input as JSON to stdin and reads the answer from stdout (parsed as JSON, otherwise the stripped text; HTTP answers must be JSON). Only available when the server sets `RUNNER_ALLOW_COMMAND_TARGETS=true`; `RUNNER_COMMAND_ALLOWLIST` restricts `argv[0]`. The program gets a clean environment: `PATH`, the `RUNNER_SECRET_*` variables named in `env_from` (each must be set, or the spec is refused with 422), `RELIABILITY_CASE` and `RELIABILITY_TRIAL`. Stderr is discarded and a non-zero exit is an errored trial. When the trial ends, also after a normal exit, the program's process group is killed; see [Limits](#limits) for what that cleanup does not reach.
 
 ### Checkers
 
@@ -344,8 +369,14 @@ Regex, JSON Schema and JSONPath work runs in evaluation worker processes (`RUNNE
 |---|---|---|
 | `equals` | `path`, `value` | the value equals `value` with JSON semantics (`true` is not `1`; `1` equals `1.0`) |
 | `regex` | `path`, `pattern`, `fullmatch` (false), `ignore_case` (false) | the value is a string and the pattern matches (search, or the whole string with `fullmatch`) |
-| `json_schema` | `path`, `json_schema` | the value is valid against the schema: Draft 7 or Draft 2020-12 (from `$schema`, default 2020-12; other dialects are refused). Remote `$ref`s are never fetched. A failure detail is the schema path and keyword, for example `schema validation failed: /properties/status/type` |
-| `http` | `url`, `headers_from_env`, `bearer_token_env` | the checker answers `{"pass": true}`. It receives `{"case_id", "trial", "input", "output"}`; an optional `"reason"` string becomes the detail. Limited by `RUNNER_CHECKER_TIMEOUT_S`; its secrets are bound to hosts as for targets |
+| `json_schema` | `path`, `json_schema` | the value is valid against the schema: Draft 7 or Draft 2020-12 (from `$schema`, default 2020-12; other dialects are refused). Remote `$ref`s are never fetched. Patterns are checked before the run in the schema-bearing keywords of the dialect only; values of `const`, `enum`, `examples` and `default` are data, so `{"const": {"pattern": "["}}` is accepted. A failure detail is the schema path and keyword, for example `schema validation failed: /properties/status/type` |
+| `http` | `url`, `headers_from_env`, `bearer_token_env` | the checker answers `{"pass": true}`. It receives `{"case_id", "trial", "input", "output"}`; an optional `"reason"` string becomes the detail. Limited by `RUNNER_CHECKER_TIMEOUT_S`; its secrets are bound to origins as for targets. See below for what it may receive |
+
+An `http` checker receives the target's output, so two rules guard what leaves the runner through it:
+
+- Forwarding: when the target used any secret (`headers_from_env`, `bearer_token_env`, or a command target's `env_from`), the checker receives the output only when its origin is allowed for every one of those secrets, by the same rule as sending the secret itself (listed in that secret's `_HOSTS`, https unless `RUNNER_ALLOW_HTTP_SECRETS=true`). A command target secret without a `_HOSTS` list therefore cannot be combined with an `http` checker. This is refused with 422 at submit (`checker: ` or `case <id>: checker: ` before the message) and is an errored trial at run time: `the target uses RUNNER_SECRET_AGENT_KEY, which is not bound to the checker origin judge.example.com:443, so its output is not forwarded (list the origin in RUNNER_SECRET_AGENT_KEY_HOSTS)`.
+- Content: an output that contains any configured nonempty `RUNNER_SECRET_*` value (as it is or in its JSON string escaping, in values, keys or numbers) is never sent; the trial is errored with `checker request not sent: the output contains a configured secret value`.
+- Size: the request body is encoded in a worker thread and stops as soon as the encoded output passes `RUNNER_MAX_RESPONSE_BYTES` or the encoded case input passes `RUNNER_MAX_REQUEST_BYTES`, so an `answer_path` that selects overlapping or repeated parts of the answer cannot expand without bound. Nothing is sent; the trial is errored with `checker request not sent: the output is larger than <N> bytes` (or `the case input is larger than <N> bytes`).
 
 ### Gate
 
@@ -357,7 +388,7 @@ Regex, JSON Schema and JSONPath work runs in evaluation worker processes (`RUNNE
 - `scope`: `mean` checks the overall values; `every_case` checks every case.
 - Coverage with `mean`: a k metric fails when its mean does not cover every case (`mean covers 3 of 4 cases`: a case has fewer than k counted trials), and `pass_rate` fails when a case has no counted trial. A mean over the cases that happen to have values never passes the gate on its own.
 - With `every_case`, a metric without a value fails (`fewer than 3 counted trials`, `no counted trial`).
-- `pass_rate_lower` needs `every_case`; a pooled interval over cases with different rates would be too narrow. Even with every trial passed, the Wilson lower bound is n / (n + z^2), so a minimum needs enough trials: n >= min z^2 / (1 - min), for example n >= 4 for 0.5, n >= 16 for 0.8 and n >= 35 for 0.9. A spec whose n cannot reach the minimum is refused with 422 (`pass_rate_lower >= 0.9 cannot pass with n=10 (best 0.722); it needs n >= 35`).
+- `pass_rate_lower` needs `every_case`: the pooled interval assumes one common rate for all trials, and with cases of different rates its coverage is not guaranteed (see Limits). Even with every trial passed, the Wilson lower bound is n / (n + z^2), which is below 1 for every n, so a minimum needs enough trials: n >= min z^2 / (1 - min), for example n >= 4 for 0.5, n >= 16 for 0.8 and n >= 35 for 0.9. A spec whose n cannot reach the minimum is refused with 422 (`pass_rate_lower >= 0.9 cannot pass with n=10 (best 0.722); it needs n >= 35`), and a minimum of 1 is always refused (`pass_rate_lower >= 1 can never pass`). The check uses the same comparison and tolerance as the gate, so the n it names is accepted.
 - `max_excluded_per_case` (default 0) applies with `error_policy: exclude`: every case with more errored and timed out trials than this fails the gate with an `excluded_trials` check, as ADK's crashed-runs rule does. With the default 0, excluding errored trials can never turn a failing gate into a passing one.
 - Values are compared with a tolerance of 1e-12, so 4/10 meets a minimum of 0.4. The gate passes only when every check is ok; a failing check prints its reason.
 
@@ -381,9 +412,20 @@ reliability-runner serve [--host 127.0.0.1] [--port 8080]
 reliability-runner stub-agent [--host 127.0.0.1] [--port 8081] [--seed N]
 ```
 
-`run` with `--server` submits the spec to that server; the token is read from the environment variable named by `--token-env` and never printed. Without `--server` it runs the spec in its own process (local mode): the same run manager, submit checks and evaluation workers as the server, settings from the same `RUNNER_*` variables (so `RUNNER_ALLOW_PRIVATE_NETWORKS` and `RUNNER_ALLOW_COMMAND_TARGETS` apply), an in-memory database and no token. A CI job needs no server.
+`run` with `--server` submits the spec to that server; the token is read from the environment variable named by `--token-env` and never printed. A token with whitespace (a trailing newline from a file, say), control characters or non-ASCII characters is refused before any request is made, and errors while talking to the server name the exception class only, since their text can quote request headers:
 
-Either way it waits until the run finishes, prints the table (or the run view with `--json`), then up to three distinct failure details for every case with failed, errored or timed out trials, and writes the JUnit report when asked. A poll that fails (no connection, 429 or 5xx) is retried after a pause that doubles from `--poll` up to 10 s; after 5 failures in a row it sends a cancel and exits 2. After `--wait-timeout` seconds, on Ctrl-C or on SIGTERM it cancels the run and exits 2.
+```text
+reliability-runner: error: the value of RUNNER_API_TOKEN is not a valid bearer token: use printable ASCII characters without spaces, line breaks or other control characters
+```
+ Without `--server` it runs the spec in its own process (local mode): the same run manager, submit checks and evaluation workers as the server, settings from the same `RUNNER_*` variables (so `RUNNER_ALLOW_PRIVATE_NETWORKS` and `RUNNER_ALLOW_COMMAND_TARGETS` apply), an in-memory database and no token. A CI job needs no server.
+
+Either way it waits until the run finishes, prints the table (or the run view with `--json`), then up to three distinct failure details for every case with failed, errored or timed out trials, and writes the JUnit report when asked. A poll that fails (no connection, 429 or 5xx) is retried after a pause that doubles from `--poll` up to 10 s; after 5 failures in a row it sends a cancel and exits 2. `--wait-timeout` is a wall-clock deadline: every pause, retry and request is cut to the time left, an answer that arrives after it is not accepted even when the run has finished, and the run is cancelled with exit 2. Ctrl-C and SIGTERM cancel the run and exit 2 as well. Server answers are read with size limits (8 MiB for the run view, 32 MiB each for the trials and the JUnit report, 1 MiB for other calls); a larger answer is refused.
+
+With `--server`, the final run view is checked against the submitted spec before the exit code is taken from it. A view the client cannot read, a completed run without its score or with trials missing, a gated run without an explicit `"pass"` or `"fail"` verdict, a verdict that contradicts the gate result in the score, or a verdict for a run submitted without a gate gives exit 2, for example:
+
+```text
+reliability-runner: error: run ffffffffffffffffffffffffffffffff: the final view does not match the submitted spec: verdict pass contradicts the gate result fail
+```
 
 Overrides, applied to the spec before it is submitted:
 
@@ -401,7 +443,7 @@ Exit codes of `run` and `score`:
 |---|---|
 | 0 | completed, and the gate passed or there is no gate |
 | 1 | completed, and the gate failed |
-| 2 | the run failed (for example `no trial produced an answer`) or was cancelled, it was interrupted, or a usage, input, network or server error (message on stderr) |
+| 2 | the run failed (for example `no trial produced an answer`) or was cancelled, it was interrupted or passed `--wait-timeout`, the server's final view does not match the submitted spec, or a usage, input, network or server error (message on stderr) |
 
 `serve` reads its settings from the environment (see Configuration). Without `RUNNER_API_TOKEN` it serves without a token when `--host` is a loopback address (127.0.0.0/8, `::1`, `localhost`) and says so on stderr; for any other address it refuses to start unless `RUNNER_ALLOW_ANONYMOUS=true`. `stub-agent` reads `STUB_SEED` (default 2026), `STUB_ERROR_RATE` and `STUB_SLOW_RATE` (probability per trial of an HTTP 500 or a slow answer, default 0) and `STUB_SLOW_S` (default 5). Its success rates are 1.0, 0.8, 0.4 and 0.0 for `check_order_status`, `cancel_order`, `change_address` and `refund_damaged_item`, and 0.5 for any other task. Within every block of ten trials exactly that share succeeds; the seed decides which trials.
 
@@ -420,13 +462,13 @@ For one case, n is the number of counted trials and c the number of passed trial
 
 Error policy: with `fail` (default) every trial counts and errored and timed out trials count as failures. With `exclude` only passed and failed trials count; errored and timed out trials are left out of n and still shown in the counts.
 
-Overall row: the counts are summed. `pass_rate` is the mean of the per-case pass rates over the cases with at least one counted trial (`cases_with_trials` says how many), so every case weighs the same, as in the pass@k and pass^k means; at k = 1, once every case has a counted trial, it equals the mean pass@1 and pass^1. `pooled_pass_rate` and `ci95` pool all counted trials of all cases (the `pooled:` line of the table); they assume one rate for all trials, are descriptive only and are not used by the gate. pass@k and pass^k are the mean over the cases that have a value for that k (`cases_covered` says how many).
+Overall row: the counts are summed. `pass_rate` is the mean of the per-case pass rates over the cases with at least one counted trial (`cases_with_trials` says how many), so every case weighs the same, as in the pass@k and pass^k means; at k = 1, once every case has a counted trial, it equals the mean pass@1 and pass^1. `pooled_pass_rate` and `ci95` pool all counted trials of all cases (the `pooled:` line of the table); the interval is a binomial interval for one common rate, is descriptive only and is not used by the gate (see Limits). pass@k and pass^k are the mean over the cases that have a value for that k (`cases_covered` says how many).
 
 Mean and pooled rate differ when cases have different numbers of counted trials. For the matrix `{"a": "PPPPPPPPPP", "b": "F"}` the mean pass rate is 0.5 and the pooled rate 10/11 = 0.909; with `error_policy: exclude` errored trials make the counts uneven in the same way.
 
 ### From ADK or Inspect logs
 
-There are no converters in v1. Build the neutral matrix yourself: one row per case, one entry per run (ADK) or epoch (Inspect), in order, as a string of `P`, `F`, `E`, `T` or a list of booleans or outcome names (`passed`, `failed`, `errored`, `timed_out`). Then call `reliability-runner score` or `POST /score`.
+There are no converters in v1. Build the neutral matrix yourself: one row per case, one entry per run (ADK) or epoch (Inspect), in order, as a string of `P`, `F`, `E`, `T` or a list of booleans or outcome names (`passed`, `failed`, `errored`, `timed_out`). Booleans must be JSON `true` or `false`: a number such as a process exit code `1` is refused (422, exit 2), never read as `true`. Then call `reliability-runner score` or `POST /score`.
 
 ```json
 {"matrix": {"cancel_order": "PPFPP", "change_address": [false, true, false, false, true]}, "k": [1, 3]}
@@ -435,25 +477,26 @@ There are no converters in v1. Build the neutral matrix yourself: one row per ca
 ## Limits
 
 - Trials must be independent. Turn off every cache in front of the agent (HTTP caches, prompt or response caches, memoised tool results), or the repeated trials measure the cache, not the agent.
-- The pooled interval assumes independent trials with one rate. Trials of one case share that case, so when cases differ a lot the pooled interval is too narrow; read the per-case rows, and use `pass_rate_lower` per case.
+- The pooled interval is a Wilson interval for one common success rate of independent trials. When cases have different rates, that binomial model does not hold and its coverage is not guaranteed; different rates alone do not make it too narrow or too wide (two equally sampled deterministic cases with rates 0 and 1 always pool to 1/2, yet the interval has positive width). Dependence between trials of a case, and the choice of cases themselves, also affect how it can be read. It is descriptive only: read the per-case rows, and use `pass_rate_lower` per case for a gate.
 - Small n gives coarse values: with n = 5 the pass rate moves in steps of 0.2 and the Wilson interval is wide.
 - HTTP answers must be JSON; command answers may be plain text.
 - No model-as-judge checker. Use an `http` checker to call your own judge.
 - Interrupted runs are marked failed, not resumed.
 - Command targets run as the server user without a sandbox. The allowlist checks `argv[0]` only: an interpreter on it (`python`, `sh`, `node`) means arbitrary code. Enable command targets only where the run specs are trusted.
+- Command target cleanup: when a trial ends, also after a normal exit, the program's process group is killed, which stops background children that stayed in that group. A descendant that leaves the group (`setsid`, `setpgid`, a daemonizing double fork) is not reached and can outlive the trial; run untrusted programs inside a container or another OS-level boundary if that matters. The answer is read until stdout closes, so a background child that keeps the inherited stdout open makes the trial run until it closes or the trial times out.
 - One process per database: the server takes an exclusive lock on its SQLite file, and a second server on the same file fails at startup. No horizontal scaling.
-- Evaluation workers have a time limit, not a memory limit. Hostile patterns in one run can keep the workers busy for other runs (raise `RUNNER_EVAL_WORKERS` to give them more room), and a regex checker can take up to twice `RUNNER_EVAL_TIMEOUT_S` (compile, then match). Parsing a response of up to `RUNNER_MAX_RESPONSE_BYTES` as JSON stays in the server process (linear time).
+- Evaluation workers have a time limit, not a memory limit. Hostile patterns in one run can keep the workers busy for other runs (raise `RUNNER_EVAL_WORKERS` to give them more room); a submit-time check that finds no free worker within four times `RUNNER_EVAL_TIMEOUT_S` is refused with 422 instead of waiting without end, while a trial waits until a worker is free, so load from one run delays the trials of other runs but does not turn them into errors (the trial wait is bounded by `RUNNER_MAX_RUN_SECONDS` and by cancelling the run). A worker that cannot be replaced because the operating system refuses a pipe, a process or a thread (too many open files, for example) is retried with a backoff of 0.1 s doubling to 5 s, so the pool recovers once the system does. A regex checker can take up to twice `RUNNER_EVAL_TIMEOUT_S` (compile, then match). Parsing a response of up to `RUNNER_MAX_RESPONSE_BYTES` as JSON stays in the server process (linear time).
 - Runs that completed before the gate verdict was stored show `gate: null` in `GET /runs`; their run view still computes it.
 
 ## Security
 
-- Outbound guard: targets and HTTP checkers may use http or https only, with no credentials in the URL, no IPv6 zone ids and no non-canonical IPv4 forms (`2130706433`, `0x7f.1`). Every resolved address is checked at connect time and the connection goes to the vetted address, so DNS rebinding cannot redirect it. By default only public addresses pass. `RUNNER_ALLOW_PRIVATE_NETWORKS=true` admits private and loopback addresses for local tests; cloud metadata (169.254.169.254 and others, also when embedded in 6to4, Teredo or SIIT IPv6 forms), link-local, multicast and unspecified addresses (0.0.0.0/8) stay blocked in every mode. Redirects are never followed, compressed responses are refused and proxy settings from the environment are ignored.
-- Secrets: a spec names environment variables, and only names starting with `RUNNER_SECRET_` are read. A secret goes only to the hosts in its `RUNNER_SECRET_<NAME>_HOSTS` list. Values are never stored, logged or returned; every stored trial detail has secret values replaced by `[redacted]`, and details name the variable at most.
+- Outbound guard: targets and HTTP checkers may use http or https only, with no credentials in the URL, no IPv6 zone ids and no non-canonical IPv4 forms (`2130706433`, `0x7f.1`). Every resolved address is checked at connect time and the connection goes to the vetted address, so DNS rebinding cannot redirect it. By default only public addresses pass. Public-only mode also refuses IPv6 site-local addresses (`fec0::/10`), which Python reports as global. `RUNNER_ALLOW_PRIVATE_NETWORKS=true` admits private and loopback addresses for local tests; cloud metadata (169.254.169.254 and others, also when embedded in 6to4, Teredo or SIIT IPv6 forms), link-local, multicast and unspecified addresses (0.0.0.0/8), and the NAT64 local-use prefix `64:ff9b:1::/48` (its embedded IPv4 destination cannot be checked without the deployment's translation prefix) stay blocked in every mode. Redirects are never followed, compressed responses are refused, proxy settings from the environment are ignored, and the outbound client never stores or sends cookies: a `Set-Cookie` from a target or checker has no effect on later calls, so a target that needs a session must get it from a header secret.
+- Secrets: a spec names environment variables, and only names starting with `RUNNER_SECRET_` are read. A secret goes only to the origins in its `RUNNER_SECRET_<NAME>_HOSTS` list, over https unless `RUNNER_ALLOW_HTTP_SECRETS=true`, and the output of a target that used secrets goes only to an `http` checker on an origin allowed for all of them; an output that contains a secret value is never forwarded. Values are never stored, logged or returned. Before a trial detail is stored, every nonempty secret value in it is replaced by `[redacted]` (all occurrences, overlapping values merged into one marker so no part of a longer value stays visible), then the detail is cut to 200 characters; details name the variable at most. A nonempty secret value shorter than 8 characters stops the server (and local `run`) at startup with an error that names the variable only, since such a value matches ordinary text: it would be redacted wherever that text occurs in a detail and would block checker forwarding of every output that contains it.
 - Bounded evaluation: regex, JSON Schema and JSONPath work runs in worker processes with a hard time limit (`RUNNER_EVAL_TIMEOUT_S`), so catastrophic backtracking, schema `$ref` fan-out or `uniqueItems` on a large array cannot stall the server. JSON in specs is nested at most 64 levels.
 - Size limits and timeouts: request bodies above `RUNNER_MAX_REQUEST_BYTES` get 413 (by Content-Length, and while reading a chunked body); target, checker and program output above `RUNNER_MAX_RESPONSE_BYTES` is an errored trial; every target call is bounded by `timeout_s`, HTTP checkers by `RUNNER_CHECKER_TIMEOUT_S`, a run by `RUNNER_MAX_RUN_SECONDS`, the queue by `RUNNER_MAX_QUEUED_RUNS`.
 - Access: set `RUNNER_API_TOKEN` (at least 16 characters) whenever anyone else can reach the port. It is checked in constant time before the request body is read. Without a token the server refuses to start unless `RUNNER_ALLOW_ANONYMOUS=true` (`serve` on a loopback address allows it on its own). The Host header must be in `RUNNER_ALLOWED_HOSTS`, which blocks DNS rebinding from a browser against a local server.
 - Command targets are off by default and set off explicitly in the container image.
-- Bind to localhost (the default for `serve` and in `compose.yaml`) and put a TLS reverse proxy in front to expose the API. The container runs as uid 10001 with a read-only root file system, no capabilities and `no-new-privileges`; the evaluation workers need no writable path. The base images are pinned by digest.
+- Bind to localhost (the default for `serve` and in `compose.yaml`) and put a TLS reverse proxy in front to expose the API. The container runs as uid 10001 with a read-only root file system, no capabilities and `no-new-privileges`; the evaluation workers need no writable path. The base images and the Dockerfile frontend are pinned by digest, and the isolated project build uses hatchling and its dependencies at exact versions (`[tool.uv] build-constraint-dependencies` in `pyproject.toml`, recorded in `uv.lock`). CI and the example workflow pin every action by full commit SHA and uv by version.
 - Logs carry run ids, statuses and outcome counts, never header values or agent output.
 
 See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
@@ -470,6 +513,7 @@ All settings come from environment variables, read once at startup (server) or p
 | `RUNNER_ALLOWED_HOSTS` | `localhost,127.0.0.1,::1` | Comma-separated Host header values accepted (port ignored); `*` accepts any |
 | `RUNNER_ALLOW_PRIVATE_NETWORKS` | `false` | Allow private and loopback addresses for targets and checkers |
 | `RUNNER_ALLOW_COMMAND_TARGETS` | `false` | Allow command targets |
+| `RUNNER_ALLOW_HTTP_SECRETS` | `false` | Allow a request that carries a `RUNNER_SECRET_*` value (target or HTTP checker header, or a checker that receives the output of a target that used secrets) to use cleartext `http`. Without it, secrets go over https only |
 | `RUNNER_COMMAND_ALLOWLIST` | unset | Comma-separated list; `argv[0]` of a command target must be one of them |
 | `RUNNER_MAX_RESPONSE_BYTES` | `1048576` | Largest target, checker or program output read (1024 to 16777216) |
 | `RUNNER_MAX_REQUEST_BYTES` | `2097152` | Largest request body accepted (1024 to 33554432) |
@@ -479,18 +523,19 @@ All settings come from environment variables, read once at startup (server) or p
 | `RUNNER_MAX_QUEUED_RUNS` | `100` | Runs waiting in the queue; `POST /runs` answers 429 beyond it (0 to 10000) |
 | `RUNNER_MAX_RUN_SECONDS` | `3600` | Wall-clock limit of one run once it runs; past it the run is cancelled and failed (10 to 86400) |
 | `RUNNER_EVAL_WORKERS` | `2` | Evaluation worker processes for regex, JSON Schema and JSONPath work (1 to 32) |
-| `RUNNER_EVAL_TIMEOUT_S` | `2` | Time limit of one evaluation in seconds; the worker is killed and replaced past it (1 to 60) |
-| `RUNNER_SECRET_<NAME>` | | Values that specs reference by name in `headers_from_env`, `bearer_token_env` and `env_from` |
-| `RUNNER_SECRET_<NAME>_HOSTS` | unset | Comma-separated hosts that may receive `RUNNER_SECRET_<NAME>` (HTTP targets and checkers); names ending in `_HOSTS` are never secrets |
+| `RUNNER_EVAL_TIMEOUT_S` | `2` | Time limit of one evaluation in seconds; the worker is killed and replaced past it (1 to 60). A submit-time check waits at most four times this for a free worker (8 s by default), then the submit is refused with 422; a trial waits until a worker is free |
+| `RUNNER_SECRET_<NAME>` | | Values that specs reference by name in `headers_from_env`, `bearer_token_env` and `env_from`. A nonempty value must be at least 8 characters, or startup fails naming the variable |
+| `RUNNER_SECRET_<NAME>_HOSTS` | unset | Comma-separated origins that may receive `RUNNER_SECRET_<NAME>` (HTTP targets and checkers, and checkers that receive the output of a target that used it): `host` for https on 443, `host:port`, `[ipv6]:port`. A non-ASCII host name is listed in its Unicode form (a punycode entry never matches it). An invalid entry stops the server at startup; names ending in `_HOSTS` are never secrets |
 
 ## Development
 
 ```sh
 uv sync
+uv lock --check
 uv run ruff check . && uv run ruff format --check . && uv run mypy src && uv run pytest -q
 ```
 
-CI runs these on Python 3.12 and 3.13 and the Compose quickstart. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+CI runs these on Python 3.12 and 3.13 and the Compose quickstart; `uv lock --check` fails when `uv.lock` no longer matches `pyproject.toml`. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

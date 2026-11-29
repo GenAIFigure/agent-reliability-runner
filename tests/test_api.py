@@ -8,11 +8,13 @@ import xml.etree.ElementTree as ET
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
 from servers import make_settings, runner, spec_for, stub, wait_status
 
+from reliability_runner import app as app_module
 from reliability_runner import runner as runner_module
 from reliability_runner.app import create_app, host_of
 from reliability_runner.config import ConfigError
@@ -494,12 +496,13 @@ async def test_details_are_redacted_and_cut_before_storing(
 
 async def test_secret_values_never_stored(tmp_path: Path) -> None:
     secret = "s3cr3t-value-never-on-disk"
-    environ = {
-        "RUNNER_SECRET_AGENT_TOKEN": secret,
-        "RUNNER_SECRET_AGENT_TOKEN_HOSTS": "127.0.0.1",
-    }
-    settings = make_settings(tmp_path, environ=environ)
     with stub(seed=2026) as url:
+        # Secrets are bound to an origin (host:port) and need opting in to http.
+        environ = {
+            "RUNNER_SECRET_AGENT_TOKEN": secret,
+            "RUNNER_SECRET_AGENT_TOKEN_HOSTS": f"127.0.0.1:{urlsplit(url).port}",
+        }
+        settings = make_settings(tmp_path, environ=environ, allow_http_secrets=True)
         async with runner(settings) as client:
             spec = spec_for(url, n=2, k=[1])
             spec["target"]["bearer_token_env"] = "RUNNER_SECRET_AGENT_TOKEN"
@@ -565,3 +568,143 @@ async def test_score_endpoint_with_the_article_matrix(tmp_path: Path) -> None:
     assert bad.status_code == 422
     assert bad.json()["detail"].startswith("case a: invalid letter 'X'")
     assert gate_k.status_code == 422
+
+
+async def test_score_endpoint_refuses_numeric_outcomes(tmp_path: Path) -> None:
+    # Review finding 13: [1] once became [true] and passed a gate of pass_rate >= 1.
+    request = {
+        "matrix": {"a": [1]},
+        "k": [1],
+        "gate": {"thresholds": [{"metric": "pass_rate", "min": 1}]},
+    }
+    async with runner(make_settings(tmp_path)) as client:
+        response = await client.post("/score", json=request)
+    assert response.status_code == 422, response.text
+
+
+async def test_pass_rate_lower_min_1_is_422(tmp_path: Path) -> None:
+    # Review finding 14: the spec validator divided by 1 - min and answered 500.
+    gate = {"scope": "every_case", "thresholds": [{"metric": "pass_rate_lower", "min": 1}]}
+    spec = spec_for("http://127.0.0.1:9/agent", gate=gate)
+    async with runner(make_settings(tmp_path)) as client:
+        response = await client.post("/runs", json=spec)
+    assert response.status_code == 422, response.text
+    assert "pass_rate_lower >= 1 can never pass" in response.json()["detail"]
+
+
+# --- review finding 8: queue admission before expensive validation --------------------------
+
+
+class _CountingValidation:
+    """Stands in for runner.validate_for_submit; can hold a submission inside validation."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.release.set()
+        self.real = runner_module.validate_for_submit
+
+    async def __call__(self, spec: Any, settings: Any, pool: Any) -> None:
+        self.calls += 1
+        self.entered.set()
+        await self.release.wait()
+        await self.real(spec, settings, pool)
+
+
+@pytest.fixture
+def validation(monkeypatch: pytest.MonkeyPatch) -> _CountingValidation:
+    counting = _CountingValidation()
+    monkeypatch.setattr(app_module, "validate_for_submit", counting)
+    return counting
+
+
+def _regex_spec(url: str) -> dict[str, Any]:
+    one_case = [spec_for("x")["cases"][0]]
+    one_case[0]["checker"] = {"type": "regex", "path": "$.status", "pattern": "^ship"}
+    return spec_for(url, cases=one_case, n=1, k=[1], parallelism=1)
+
+
+async def test_full_queue_answers_429_without_validating(
+    tmp_path: Path, validation: _CountingValidation
+) -> None:
+    settings = make_settings(tmp_path, max_active_runs=1, max_queued_runs=1)
+    with stub(seed=2026, slow_rate=1.0, slow_s=0.5) as url:
+        async with runner(settings) as client:
+            spec = _regex_spec(url)
+            assert (await client.post("/runs", json=spec)).status_code == 202
+            second = await client.post("/runs", json=spec)
+            assert second.status_code == 202
+            before = validation.calls
+            third = await client.post("/runs", json=spec)
+            assert third.status_code == 429
+            # Refused before any pattern was compiled.
+            assert validation.calls == before
+            await wait_status(client, second.json()["id"], TERMINAL)
+
+
+async def test_submission_in_validation_holds_its_queue_slot(
+    tmp_path: Path, validation: _CountingValidation
+) -> None:
+    settings = make_settings(tmp_path, max_active_runs=1, max_queued_runs=0)
+    with stub(seed=2026) as url:
+        async with runner(settings) as client:
+            spec = _regex_spec(url)
+            validation.release.clear()
+            first = asyncio.create_task(client.post("/runs", json=spec))
+            await asyncio.wait_for(validation.entered.wait(), 5)
+            # The only slot is reserved by the submission being validated.
+            second = await asyncio.wait_for(client.post("/runs", json=spec), 5)
+            assert second.status_code == 429
+            assert validation.calls == 1
+            validation.release.set()
+            created = await first
+            assert created.status_code == 202
+            await wait_status(client, created.json()["id"], TERMINAL)
+
+
+async def test_rejected_or_cancelled_submission_releases_its_slot(
+    tmp_path: Path, validation: _CountingValidation
+) -> None:
+    settings = make_settings(tmp_path, max_active_runs=1, max_queued_runs=0)
+    with stub(seed=2026) as url:
+        async with runner(settings) as client:
+            bad = _regex_spec(url)
+            bad["cases"][0]["checker"]["pattern"] = "(["
+            for _ in range(3):
+                assert (await client.post("/runs", json=bad)).status_code == 422
+            # A submission cancelled during validation gives its slot back too.
+            validation.release.clear()
+            validation.entered.clear()
+            pending = asyncio.create_task(client.post("/runs", json=_regex_spec(url)))
+            await asyncio.wait_for(validation.entered.wait(), 5)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            validation.release.set()
+            good = await client.post("/runs", json=_regex_spec(url))
+            assert good.status_code == 202, good.text
+            await wait_status(client, good.json()["id"], TERMINAL)
+
+
+async def test_checker_outside_the_secret_origins_is_422(tmp_path: Path) -> None:
+    # The runner passes the target to the checker validation (forwarding policy):
+    # an HTTP checker on an origin the target's secret is not bound to is refused.
+    secret = "forwarding-secret-value-01"
+    with stub(seed=2026) as url, stub(seed=1) as other:
+        environ = {
+            "RUNNER_SECRET_AGENT_TOKEN": secret,
+            "RUNNER_SECRET_AGENT_TOKEN_HOSTS": f"127.0.0.1:{urlsplit(url).port}",
+        }
+        settings = make_settings(tmp_path, environ=environ, allow_http_secrets=True)
+        spec = spec_for(url, n=1, k=[1])
+        spec["target"]["bearer_token_env"] = "RUNNER_SECRET_AGENT_TOKEN"
+        for case in spec["cases"]:
+            case["checker"] = {"type": "http", "url": other}
+        async with runner(settings) as client:
+            response = await client.post("/runs", json=spec)
+            listed = (await client.get("/runs")).json()
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"].startswith("case check_order_status: checker:")
+    assert secret not in response.text
+    assert listed == []

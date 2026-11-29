@@ -1,8 +1,9 @@
 """Command line interface.
 
 Exit codes: 0 when the gate passes or there is no gate, 1 when the gate fails,
-2 on a usage or input error, a failed or cancelled run, or an interrupt (the
-message goes to stderr).
+2 on a usage or input error, a failed or cancelled run, an interrupt, a run
+that passed --wait-timeout, or a final run view that does not match the
+submitted spec (the message goes to stderr).
 """
 
 from __future__ import annotations
@@ -350,41 +351,133 @@ def _add_score_command(subparsers: argparse._SubParsersAction[argparse.ArgumentP
 
 # Longest server error text printed on stderr.
 _MAX_SERVER_DETAIL = 500
+# Wall-clock limit of one API call outside the polling (submit, reports).
+_REQUEST_TIMEOUT_S = 30.0
+_REPORT_TIMEOUT_S = 120.0
+_CANCEL_TIMEOUT_S = 5.0
+# Largest answer read from each kind of endpoint. Bounded by the server's own
+# limits with room to spare: a run view holds at most 500 case scores, the
+# trials list and the JUnit report at most 10,000 trials with 200-character
+# details. A larger answer is refused, not buffered.
+_MAX_SMALL_BYTES = 1024 * 1024
+_MAX_VIEW_BYTES = 8 * 1024 * 1024
+_MAX_TRIALS_BYTES = 32 * 1024 * 1024
+_MAX_JUNIT_BYTES = 32 * 1024 * 1024
+
+_KNOWN_STATUSES = frozenset(item.value for item in RunStatus)
 
 
-def _server_detail(response: httpx.Response) -> str:
+@dataclasses.dataclass(frozen=True)
+class _Answer:
+    """A server answer read within a byte and a time limit."""
+
+    status_code: int
+    content: bytes
+    reason_phrase: str
+
+    def json(self) -> Any:
+        """The body as JSON. Raises ValueError."""
+        return json.loads(self.content)
+
+
+class _ResponseTooLarge(CliError):
+    def __init__(self, limit: int) -> None:
+        super().__init__(f"the server answered with more than {limit} bytes; nothing was read")
+
+
+class _ResponseTooSlow(Exception):
+    """The answer did not arrive completely within its wall-clock limit."""
+
+
+class _ResponseEncoded(CliError):
+    def __init__(self) -> None:
+        super().__init__("the server answered with a compressed body; nothing was read")
+
+
+def _fetch(
+    client: httpx.Client,
+    method: str,
+    path: str,
+    *,
+    limit: int,
+    wall_s: float,
+    body: Any = None,
+) -> _Answer:
+    """One request, its answer streamed and cut off past ``limit`` bytes or ``wall_s`` seconds.
+
+    Raises httpx.HTTPError, _ResponseTooLarge, _ResponseEncoded and
+    _ResponseTooSlow. Each network operation also has ``wall_s`` (at most
+    _REQUEST_TIMEOUT_S) as its timeout, so a stalled server cannot hold a
+    read past the limit either. The request asks for an uncompressed answer
+    and the bytes are counted as received: a compressed answer is refused
+    before anything is decoded, since one small compressed chunk can expand
+    to far more than ``limit`` in memory.
+    """
+    started = time.monotonic()
+    timeout = httpx.Timeout(max(min(wall_s, _REQUEST_TIMEOUT_S), 0.001))
+    extra: dict[str, Any] = {} if body is None else {"json": body}
+    identity = {"Accept-Encoding": "identity"}
+    with client.stream(method, path, timeout=timeout, headers=identity, **extra) as response:
+        encoding = response.headers.get("content-encoding", "").strip().lower()
+        if encoding not in ("", "identity"):
+            raise _ResponseEncoded
+        declared = response.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > limit:
+            raise _ResponseTooLarge(limit)
+        chunks: list[bytes] = []
+        size = 0
+        # With no content encoding, iter_bytes yields the bytes as received.
+        for chunk in response.iter_bytes():
+            size += len(chunk)
+            if size > limit:
+                raise _ResponseTooLarge(limit)
+            if time.monotonic() - started > wall_s:
+                raise _ResponseTooSlow
+            chunks.append(chunk)
+        if time.monotonic() - started > wall_s:
+            raise _ResponseTooSlow
+        return _Answer(response.status_code, b"".join(chunks), response.reason_phrase)
+
+
+def _server_detail(answer: _Answer) -> str:
     try:
-        data = response.json()
+        data = answer.json()
     except ValueError:
-        return response.reason_phrase or "no detail"
+        return answer.reason_phrase or "no detail"
     if isinstance(data, dict) and "detail" in data:
         detail = data["detail"]
         text = detail if isinstance(detail, str) else json.dumps(detail)
         return text[:_MAX_SERVER_DETAIL]
-    return response.reason_phrase or "no detail"
+    return answer.reason_phrase or "no detail"
 
 
 def _call(
-    client: httpx.Client, method: str, path: str, expect: int, body: Any = None
-) -> httpx.Response:
+    client: httpx.Client,
+    method: str,
+    path: str,
+    expect: int,
+    body: Any = None,
+    *,
+    limit: int = _MAX_SMALL_BYTES,
+    wall_s: float = _REQUEST_TIMEOUT_S,
+) -> _Answer:
     """One API call. Raises CliError with the server's detail, never a header value."""
     try:
-        if body is None:
-            response = client.request(method, path)
-        else:
-            response = client.request(method, path, json=body)
+        answer = _fetch(client, method, path, limit=limit, wall_s=wall_s, body=body)
     except httpx.HTTPError as exc:
-        raise CliError(f"cannot reach the server ({type(exc).__name__}): {exc}") from None
-    if response.status_code != expect:
-        raise CliError(
-            f"{method} {path} answered {response.status_code}: {_server_detail(response)}"
-        )
-    return response
+        # Only the class name: transport exception text can quote request
+        # headers, the Authorization header included.
+        raise CliError(f"cannot reach the server ({type(exc).__name__})") from None
+    except _ResponseTooSlow:
+        raise CliError(f"{method} {path} did not answer within {wall_s:g} s") from None
+    if answer.status_code != expect:
+        raise CliError(f"{method} {path} answered {answer.status_code}: {_server_detail(answer)}")
+    return answer
 
 
-def _json_object(response: httpx.Response) -> dict[str, Any]:
+def _json_object(answer: _Answer) -> dict[str, Any]:
     try:
-        data = response.json()
+        data = answer.json()
     except ValueError:
         raise CliError("the server answered with something that is not JSON") from None
     if not isinstance(data, dict):
@@ -394,8 +487,14 @@ def _json_object(response: httpx.Response) -> dict[str, Any]:
 
 def _send_cancel(client: httpx.Client, run_id: str) -> None:
     try:
-        client.post(f"/runs/{run_id}/cancel", timeout=5.0)
-    except httpx.HTTPError:
+        _fetch(
+            client,
+            "POST",
+            f"/runs/{run_id}/cancel",
+            limit=_MAX_VIEW_BYTES,
+            wall_s=_CANCEL_TIMEOUT_S,
+        )
+    except (httpx.HTTPError, _ResponseTooLarge, _ResponseEncoded, _ResponseTooSlow):
         print(f"reliability-runner: could not send cancel for run {run_id}", file=sys.stderr)
 
 
@@ -403,17 +502,24 @@ class _PollFailed(Exception):
     """A poll that may succeed when repeated: no connection, 429 or a 5xx answer."""
 
 
-def _poll_view(client: httpx.Client, run_id: str) -> dict[str, Any]:
+def _poll_view(client: httpx.Client, run_id: str, wall_s: float) -> dict[str, Any]:
     path = f"/runs/{run_id}"
     try:
-        response = client.get(path)
+        answer = _fetch(client, "GET", path, limit=_MAX_VIEW_BYTES, wall_s=wall_s)
     except httpx.HTTPError as exc:
         raise _PollFailed(type(exc).__name__) from None
-    if response.status_code == 429 or response.status_code >= 500:
-        raise _PollFailed(f"HTTP {response.status_code}")
-    if response.status_code != 200:
-        raise CliError(f"GET {path} answered {response.status_code}: {_server_detail(response)}")
-    return _json_object(response)
+    except _ResponseTooSlow:
+        raise _PollFailed("no complete answer in the time left") from None
+    if answer.status_code == 429 or answer.status_code >= 500:
+        raise _PollFailed(f"HTTP {answer.status_code}")
+    if answer.status_code != 200:
+        raise CliError(f"GET {path} answered {answer.status_code}: {_server_detail(answer)}")
+    view = _json_object(answer)
+    status = view.get("status")
+    if status not in _KNOWN_STATUSES:
+        shown = json.dumps(status)[:40]
+        raise CliError(f"GET {path} answered an unknown run status {shown}")
+    return view
 
 
 def _progress(view: Mapping[str, Any], last: tuple[str, int] | None) -> tuple[str, int]:
@@ -432,18 +538,28 @@ _TERMINAL_VALUES = frozenset(item.value for item in TERMINAL_STATUSES)
 def _wait_for_run(
     client: httpx.Client, run_id: str, poll_s: float, wait_timeout_s: float
 ) -> dict[str, Any]:
-    """Poll until the run is terminal.
+    """Poll until the run is terminal, at most ``wait_timeout_s`` seconds of wall-clock time.
 
     A failed poll (no connection, 429, 5xx) is retried with a doubling pause
     (poll_s x 2, x 4, ... at most 10 s). After MAX_POLL_FAILURES failures in
-    a row a cancel is sent and CliError raised.
+    a row a cancel is sent and CliError raised. The deadline caps every
+    pause, every request and every read; an answer that arrives after it is
+    not accepted, even a terminal one: a cancel is sent and CliError raised.
     """
     deadline = time.monotonic() + wait_timeout_s
     last: tuple[str, int] | None = None
     failures = 0
+
+    def expired() -> CliError:
+        _send_cancel(client, run_id)
+        return CliError(f"run {run_id} did not finish within {wait_timeout_s:g} s; cancel was sent")
+
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise expired()
         try:
-            view = _poll_view(client, run_id)
+            view = _poll_view(client, run_id, remaining)
         except _PollFailed as exc:
             failures += 1
             if failures >= MAX_POLL_FAILURES:
@@ -451,23 +567,83 @@ def _wait_for_run(
                 raise CliError(
                     f"run {run_id}: {failures} polls in a row failed (last: {exc}); cancel was sent"
                 ) from None
-            pause = min(poll_s * 2**failures, _MAX_POLL_PAUSE_S)
+            pause = min(poll_s * 2**failures, _MAX_POLL_PAUSE_S, deadline - time.monotonic())
+            if pause <= 0:
+                raise expired() from None
             print(
                 f"reliability-runner: poll failed ({exc}); retrying in {pause:g} s",
                 file=sys.stderr,
             )
             time.sleep(pause)
             continue
+        if time.monotonic() > deadline:
+            raise expired()
         failures = 0
         last = _progress(view, last)
         if last[0] in _TERMINAL_VALUES:
             return view
-        if time.monotonic() >= deadline:
-            _send_cancel(client, run_id)
-            raise CliError(
-                f"run {run_id} did not finish within {wait_timeout_s:g} s; cancel was sent"
-            )
-        time.sleep(poll_s)
+        pause = min(poll_s, deadline - time.monotonic())
+        if pause > 0:
+            time.sleep(pause)
+
+
+def _expected_trials(spec: Mapping[str, Any]) -> int | None:
+    """cases x n of a submitted spec, or None when the file does not say it plainly."""
+    cases = spec.get("cases")
+    n = spec.get("n")
+    if isinstance(cases, list) and isinstance(n, int) and not isinstance(n, bool):
+        return len(cases) * n
+    return None
+
+
+def _check_terminal_view(view: dict[str, Any], run_id: str, spec: Mapping[str, Any]) -> None:
+    """Refuse a final run view that does not fit the submitted spec. Raises CliError.
+
+    The exit code is taken from this view, so a view that cannot be read as a
+    RunView, a completed run without its score, a gated run without an
+    explicit "pass" or "fail" verdict, a verdict that contradicts the gate
+    result in the score, or a verdict for a run submitted without a gate
+    gives exit 2 instead of a pass.
+    """
+    try:
+        parsed = RunView.model_validate(view)
+    except ValidationError:
+        raise CliError(
+            f"run {run_id}: the server answered with a run view this client cannot read"
+        ) from None
+    problems: list[str] = []
+    if parsed.id != run_id:
+        problems.append(f"the view is for run {parsed.id[:64]}")
+    if parsed.status not in TERMINAL_STATUSES:
+        problems.append(f"status {parsed.status.value} is not final")
+    gated = spec.get("gate") is not None
+    score_gate = None if parsed.score is None else parsed.score.gate
+    if parsed.status is RunStatus.COMPLETED:
+        expected = _expected_trials(spec)
+        if expected is not None and parsed.trials_total != expected:
+            problems.append(f"{parsed.trials_total} trials in total, the spec has {expected}")
+        if parsed.trials_done != parsed.trials_total:
+            problems.append(f"{parsed.trials_done} of {parsed.trials_total} trials done")
+        if parsed.score is None:
+            problems.append("a completed run without a score")
+        if gated:
+            if parsed.gate is None:
+                problems.append("no gate verdict for a run submitted with a gate")
+            elif score_gate is None:
+                problems.append("no gate result in the score")
+            elif score_gate.result != parsed.gate:
+                problems.append(
+                    f"verdict {parsed.gate} contradicts the gate result {score_gate.result}"
+                )
+        elif parsed.gate is not None or score_gate is not None:
+            problems.append("a gate verdict for a run submitted without a gate")
+    elif parsed.gate is not None or score_gate is not None:
+        problems.append(f"a gate verdict for a run that ended {parsed.status.value}")
+    if problems:
+        raise CliError(
+            f"run {run_id}: the final view does not match the submitted spec: "
+            + "; ".join(problems)
+        )
 
 
 @contextlib.contextmanager
@@ -590,16 +766,39 @@ def _report(
     return _run_exit_code(view)
 
 
+def _is_token_syntax(token: str) -> bool:
+    """Printable ASCII without spaces: the characters a bearer token may hold."""
+    return all("!" <= char <= "~" for char in token)
+
+
+def _bearer_token(env_name: str | None) -> str | None:
+    """The API token from ``env_name``, or None when unset or empty. Raises CliError.
+
+    A value with whitespace (a trailing newline from a file, say), control
+    characters or non-ASCII characters is refused before any client exists,
+    and the message names the variable only, never the value.
+    """
+    token = os.environ.get(env_name) if env_name else None
+    if not token:
+        return None
+    if not _is_token_syntax(token):
+        raise CliError(
+            f"the value of {env_name} is not a valid bearer token: use printable ASCII "
+            "characters without spaces, line breaks or other control characters"
+        )
+    return token
+
+
 def _run_on_server(args: argparse.Namespace, spec: dict[str, Any]) -> int:
     headers = {"Accept": "application/json"}
-    token = os.environ.get(args.token_env) if args.token_env else None
-    if token:
+    token = _bearer_token(args.token_env)
+    if token is not None:
         headers["Authorization"] = f"Bearer {token}"
     base = args.server.rstrip("/")
     if not base.startswith(("http://", "https://")):
         raise CliError("--server must start with http:// or https://")
     trials: list[Any] | None = None
-    with httpx.Client(base_url=base, headers=headers, timeout=30.0) as client:
+    with httpx.Client(base_url=base, headers=headers, timeout=_REQUEST_TIMEOUT_S) as client:
         created = _json_object(_call(client, "POST", "/runs", 202, spec))
         run_id = str(created.get("id"))
         print(f"run {run_id} submitted to {base}", file=sys.stderr)
@@ -610,12 +809,23 @@ def _run_on_server(args: argparse.Namespace, spec: dict[str, Any]) -> int:
             _send_cancel(client, run_id)
             print(f"reliability-runner: interrupted, cancel sent for run {run_id}", file=sys.stderr)
             return EXIT_ERROR
+        _check_terminal_view(view, run_id, spec)
         if args.junit is not None:
             path = f"/runs/{run_id}/junit.xml?layout={args.junit_layout}"
-            _write_bytes(args.junit, _call(client, "GET", path, 200).content)
+            report = _call(
+                client, "GET", path, 200, limit=_MAX_JUNIT_BYTES, wall_s=_REPORT_TIMEOUT_S
+            )
+            _write_bytes(args.junit, report.content)
         if not args.json:
             try:
-                answer = _call(client, "GET", f"/runs/{run_id}/trials", 200).json()
+                answer = _call(
+                    client,
+                    "GET",
+                    f"/runs/{run_id}/trials",
+                    200,
+                    limit=_MAX_TRIALS_BYTES,
+                    wall_s=_REPORT_TIMEOUT_S,
+                ).json()
                 trials = answer if isinstance(answer, list) else None
             except (CliError, ValueError) as exc:
                 print(f"reliability-runner: no failure details: {exc}", file=sys.stderr)
@@ -705,23 +915,32 @@ async def _drive_local(
             _write_bytes(args.junit, report)
     trials = await manager.trials(run_id) or []
     rows = [trial.model_dump(mode="json") for trial in trials]
-    return _report(view.model_dump(mode="json"), rows, args)
+    final = view.model_dump(mode="json")
+    # The same consistency check as for a server's answer.
+    _check_terminal_view(final, run_id, spec.model_dump(mode="json"))
+    return _report(final, rows, args)
 
 
 async def _wait_local(
     manager: RunManager, run_id: str, args: argparse.Namespace, stop: asyncio.Event
 ) -> RunView | None:
-    """The terminal view, or None when interrupted (the run is then cancelled)."""
+    """The terminal view, or None when interrupted (the run is then cancelled).
+
+    ``args.wait_timeout`` is a wall-clock deadline, as on the --server path:
+    a pause between polls never runs past it, and a terminal view first seen
+    after it is not accepted; the run is cancelled and CliError raised.
+    """
     deadline = time.monotonic() + args.wait_timeout
     last: tuple[str, int] | None = None
     while True:
         view = await manager.view(run_id)
         if view is None:
             raise CliError(f"run {run_id} disappeared")
+        expired = time.monotonic() >= deadline
         last = _progress(view.model_dump(), last)
-        if view.status in TERMINAL_STATUSES:
+        if view.status in TERMINAL_STATUSES and not expired:
             return view
-        if stop.is_set() or time.monotonic() >= deadline:
+        if stop.is_set() or expired:
             with contextlib.suppress(TerminalError):
                 await manager.cancel(run_id)
             while (current := await manager.view(run_id)) is not None and (
@@ -733,8 +952,10 @@ async def _wait_local(
             raise CliError(
                 f"run {run_id} did not finish within {args.wait_timeout:g} s; it was cancelled"
             )
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(stop.wait(), args.poll)
+        pause = min(args.poll, deadline - time.monotonic())
+        if pause > 0:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), pause)
 
 
 def _cmd_run(args: argparse.Namespace) -> int:

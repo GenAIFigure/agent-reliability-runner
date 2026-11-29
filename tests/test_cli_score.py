@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from reliability_runner import __version__
 from reliability_runner.cli import format_table, main
 from reliability_runner.matrix import score_request
 from reliability_runner.models import ScoreRequest
@@ -235,7 +236,7 @@ def test_help_and_version_exit_0(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--help"]) == 0
     assert "score" in capsys.readouterr().out
     assert main(["--version"]) == 0
-    assert "0.1.0" in capsys.readouterr().out
+    assert __version__ in capsys.readouterr().out
 
 
 def test_format_table_notes_and_missing_values() -> None:
@@ -289,3 +290,16 @@ def test_format_gate_prints_reasons(tmp_path: Path, capsys: pytest.CaptureFixtur
     ) in out
     assert "gate (mean): fail" in out
     assert chr(0x2014) not in out
+
+
+def test_numeric_outcomes_are_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # Review finding 13: exit code 1 from an importer must not become a passed trial.
+    request = {
+        "matrix": {"a": [1]},
+        "k": [1],
+        "gate": {"thresholds": [{"metric": "pass_rate", "min": 1}]},
+    }
+    assert main(["score", _write(tmp_path, "m.json", request)]) == 2
+    captured = capsys.readouterr()
+    assert "invalid" in captured.err
+    assert "gate" not in captured.out

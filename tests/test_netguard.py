@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import gzip
 import ipaddress
 import socket
@@ -11,7 +12,7 @@ import httpx
 import pytest
 
 from reliability_runner import netguard
-from reliability_runner.config import Settings
+from reliability_runner.config import ConfigError, Settings
 from reliability_runner.netguard import (
     CompressedResponse,
     GuardError,
@@ -31,9 +32,12 @@ from reliability_runner.netguard import (
     post_json_limited,
     secret_headers,
     secret_value,
-    url_host,
+    url_endpoint,
     vet_host,
 )
+
+AGENT = url_endpoint("https://agent.example.com/")
+H = url_endpoint("https://h/")
 
 BLOCKED = [
     "127.0.0.1",
@@ -545,14 +549,14 @@ def test_secret_headers_resolve_runner_secret_variables() -> None:
         }
     )
     headers = secret_headers(
-        {"X-Api-Key": "RUNNER_SECRET_KEY"}, "RUNNER_SECRET_TOKEN", settings, "agent.example.com"
+        {"X-Api-Key": "RUNNER_SECRET_KEY"}, "RUNNER_SECRET_TOKEN", settings, AGENT
     )
     assert headers == {"X-Api-Key": SECRET, "Authorization": "Bearer tok"}
 
 
 def test_missing_secret_names_the_variable_only() -> None:
     with pytest.raises(SecretError, match="RUNNER_SECRET_MISSING is not set"):
-        secret_headers({"X-Api-Key": "RUNNER_SECRET_MISSING"}, None, Settings(environ={}), "h")
+        secret_headers({"X-Api-Key": "RUNNER_SECRET_MISSING"}, None, Settings(environ={}), H)
 
 
 def test_non_prefixed_name_is_never_read() -> None:
@@ -560,14 +564,14 @@ def test_non_prefixed_name_is_never_read() -> None:
     assert settings.secret("HOME") is None
     assert settings.secret("RUNNER_API_TOKEN") is None
     with pytest.raises(SecretError, match="not set"):
-        secret_headers({"X-Leak": "RUNNER_API_TOKEN"}, None, settings, "h")
+        secret_headers({"X-Leak": "RUNNER_API_TOKEN"}, None, settings, H)
 
 
 @pytest.mark.parametrize("value", [SECRET + "\n", SECRET + "\r\nX-Injected: 1", " " + SECRET])
 def test_bad_header_value_rejected_without_echo(value: str) -> None:
     settings = Settings(environ={"RUNNER_SECRET_KEY": value, "RUNNER_SECRET_KEY_HOSTS": "h"})
     with pytest.raises(SecretError) as info:
-        secret_headers({"X-Api-Key": "RUNNER_SECRET_KEY"}, None, settings, "h")
+        secret_headers({"X-Api-Key": "RUNNER_SECRET_KEY"}, None, settings, H)
     assert SECRET not in str(info.value)
     assert "RUNNER_SECRET_KEY" in str(info.value)
 
@@ -697,24 +701,110 @@ def test_secret_value_binding_rules() -> None:
             "RUNNER_SECRET_EMPTY_HOSTS": "api.example.com",
         }
     )
-    assert secret_value(settings, "RUNNER_SECRET_A", "api.example.com") == "value-a"
-    assert secret_value(settings, "RUNNER_SECRET_A", "127.0.0.1") == "value-a"
+    api = url_endpoint("https://api.example.com/")
+    assert secret_value(settings, "RUNNER_SECRET_A", api) == "value-a"
+    assert (
+        secret_value(settings, "RUNNER_SECRET_A", url_endpoint("https://127.0.0.1/")) == "value-a"
+    )
     # Local programs need no host binding.
     assert secret_value(settings, "RUNNER_SECRET_A", None) == "value-a"
     assert secret_value(settings, "RUNNER_SECRET_EMPTY", None) == ""
+    evil = url_endpoint("https://evil.example.com/")
     with pytest.raises(SecretError, match="not bound to this host") as info:
-        secret_value(settings, "RUNNER_SECRET_A", "evil.example.com")
+        secret_value(settings, "RUNNER_SECRET_A", evil)
     assert "value-a" not in str(info.value)
     with pytest.raises(SecretError, match="is empty"):
-        secret_value(settings, "RUNNER_SECRET_EMPTY", "api.example.com")
+        secret_value(settings, "RUNNER_SECRET_EMPTY", api)
     with pytest.raises(SecretError, match="is not set"):
-        secret_value(settings, "RUNNER_SECRET_NONE", "api.example.com")
+        secret_value(settings, "RUNNER_SECRET_NONE", api)
     # A _HOSTS variable is never a secret itself.
     with pytest.raises(SecretError):
         secret_value(settings, "RUNNER_SECRET_A_HOSTS", None)
     with pytest.raises(GuardError, match="not bound"):
-        check_secrets_for_submit(["RUNNER_SECRET_A"], settings, "evil.example.com")
-    check_secrets_for_submit(["RUNNER_SECRET_A"], settings, url_host("https://API.example.com./x"))
+        check_secrets_for_submit(["RUNNER_SECRET_A"], settings, evil)
+    check_secrets_for_submit(
+        ["RUNNER_SECRET_A"], settings, url_endpoint("https://API.example.com./x")
+    )
+
+
+# --- review round 2: secrets bound to origins (F6) ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "allowed"),
+    [
+        ("https://api.example.com/", True),
+        ("https://api.example.com:443/x", True),
+        ("https://API.Example.com./", True),
+        ("https://api.example.com:8443/", False),  # another service on the bound host
+        ("https://svc.example.com:8443/", True),
+        ("https://svc.example.com/", False),  # svc is bound on 8443 only
+        ("https://[2001:db8::1]:9443/", True),
+        ("https://[2001:db8:0::1]:9443/", True),  # same address, other spelling
+        ("https://[2001:db8::2]/", True),
+        ("https://[2001:db8::2]:8443/", False),
+        ("https://other.example.com/", False),
+    ],
+)
+def test_secret_binding_is_per_host_and_port(url: str, allowed: bool) -> None:
+    settings = Settings(
+        environ={
+            "RUNNER_SECRET_A": "value-a",
+            "RUNNER_SECRET_A_HOSTS": (
+                "api.example.com, svc.example.com:8443, [2001:db8::1]:9443, [2001:db8::2]"
+            ),
+        }
+    )
+    if allowed:
+        assert secret_value(settings, "RUNNER_SECRET_A", url_endpoint(url)) == "value-a"
+    else:
+        with pytest.raises(SecretError, match="not bound to this host and port"):
+            secret_value(settings, "RUNNER_SECRET_A", url_endpoint(url))
+
+
+def test_secret_over_http_needs_allow_http_secrets() -> None:
+    environ = {
+        "RUNNER_SECRET_A": "value-a",
+        "RUNNER_SECRET_A_HOSTS": "api.example.com, plain.example.com:80",
+    }
+    strict = Settings(environ=environ)
+    # Bound to the origin, but cleartext.
+    with pytest.raises(SecretError, match="only sent over https") as info:
+        secret_value(strict, "RUNNER_SECRET_A", url_endpoint("http://plain.example.com/"))
+    assert "value-a" not in str(info.value)
+    # "api.example.com" means https on 443: http on 80 is another origin.
+    with pytest.raises(SecretError, match="not bound"):
+        secret_value(strict, "RUNNER_SECRET_A", url_endpoint("http://api.example.com/"))
+    with pytest.raises(SecretError, match="only sent over https"):
+        secret_value(strict, "RUNNER_SECRET_A", url_endpoint("http://api.example.com:443/"))
+    relaxed = Settings(allow_http_secrets=True, environ=environ)
+    assert (
+        secret_value(relaxed, "RUNNER_SECRET_A", url_endpoint("http://plain.example.com/"))
+        == "value-a"
+    )
+    # Local programs are not affected.
+    assert secret_value(strict, "RUNNER_SECRET_A", None) == "value-a"
+
+
+def test_allow_http_secrets_setting_and_host_list_syntax() -> None:
+    assert Settings.from_env({}).allow_http_secrets is False
+    assert Settings.from_env({"RUNNER_ALLOW_HTTP_SECRETS": "true"}).allow_http_secrets is True
+    with pytest.raises(ConfigError, match="RUNNER_ALLOW_HTTP_SECRETS"):
+        Settings.from_env({"RUNNER_ALLOW_HTTP_SECRETS": "maybe"})
+    good = "a.example.com, b.example.com:8443, [::1]:9000, [2001:db8::1], 10.0.0.1:80"
+    Settings.from_env({"RUNNER_SECRET_A": "value-of-a", "RUNNER_SECRET_A_HOSTS": good})
+    for bad in (
+        "a.example.com:0",
+        "a.example.com:99999",
+        "a.example.com:x",
+        "[::1",
+        "[x]:1",
+        "https://a.example.com",
+        "a.example.com/x",
+    ):
+        with pytest.raises(ConfigError, match="RUNNER_SECRET_A_HOSTS") as info:
+            Settings.from_env({"RUNNER_SECRET_A": "secret-v", "RUNNER_SECRET_A_HOSTS": bad})
+        assert "secret-v" not in str(info.value)
 
 
 def test_plain_header_checks() -> None:
@@ -729,3 +819,100 @@ def test_plain_header_checks() -> None:
         with pytest.raises(GuardError, match=message) as info:
             check_plain_headers(headers, from_env, has_bearer=bearer)
         assert "bad" not in str(info.value)
+
+
+# --- review round 2: IPv6 gaps (F1) --------------------------------------------------------
+
+
+@pytest.mark.parametrize("address", ["fec0::1", "fec0:1234::abcd", "feff:ffff::1"])
+def test_site_local_blocked_in_public_mode(address: str) -> None:
+    # Python reports deprecated site-local fec0::/10 as global.
+    assert blocked_reason(ip(address)) is not None
+    with pytest.raises(GuardError):
+        check_url_shape(f"https://[{address}]/", allow_private=False)
+
+
+@pytest.mark.parametrize(
+    "address", ["64:ff9b:1::1", "64:ff9b:1::a00:1", "64:ff9b:1:ffff:ffff::a9fe:a9fe"]
+)
+def test_nat64_local_use_prefix_blocked_in_every_mode(address: str) -> None:
+    # The embedded IPv4 address of a local-use prefix cannot be decoded without
+    # the deployment's actual translation prefix, so the range stays blocked.
+    assert blocked_reason(ip(address)) is not None
+    assert blocked_reason(ip(address), allow_private=True) is not None
+    with pytest.raises(GuardError):
+        check_url_shape(f"https://[{address}]/", allow_private=True)
+
+
+# --- review round 2: no cookie storage or replay (F2) ------------------------------------------
+
+
+async def test_cookies_are_never_stored_or_replayed(
+    http_server: Any, local_client: httpx.AsyncClient
+) -> None:
+    await post(local_client, f"{http_server.base}/cookie")
+    await post(local_client, f"{http_server.base}/echo")
+    assert "cookie" not in http_server.requests[1].headers
+    assert len(local_client.cookies.jar) == 0
+
+
+async def test_cookies_are_never_replayed_under_concurrency(
+    http_server: Any, local_client: httpx.AsyncClient
+) -> None:
+    paths = ["/cookie", "/echo"] * 10
+    for _ in range(2):
+        await asyncio.gather(*(post(local_client, f"{http_server.base}{p}") for p in paths))
+    assert len(http_server.requests) == 40
+    assert all("cookie" not in seen.headers for seen in http_server.requests)
+    assert len(local_client.cookies.jar) == 0
+
+
+# --- review round 2: redaction (F5) ------------------------------------------------------------
+
+
+def test_redact_short_secrets() -> None:
+    settings = Settings(environ={"RUNNER_SECRET_PIN": "k7q", "RUNNER_SECRET_ONE": "Z"})
+    assert settings.redact("pin k7q and Z") == "pin [redacted] and [redacted]"
+
+
+def test_redact_overlapping_secrets_exposes_no_part_of_either() -> None:
+    settings = Settings(
+        environ={"RUNNER_SECRET_A": "abcdef", "RUNNER_SECRET_B": "defghi", "RUNNER_SECRET_C": "cd"}
+    )
+    assert settings.redact("x abcdefghi y") == "x [redacted] y"
+    # A shorter value inside a longer one does not split the longer one.
+    shorter_first = Settings(environ={"RUNNER_SECRET_S": "abc", "RUNNER_SECRET_L": "abcdefgh"})
+    assert shorter_first.redact("<abcdefgh>") == "<[redacted]>"
+
+
+def test_redact_ignores_empty_values_and_host_lists() -> None:
+    settings = Settings(
+        environ={
+            "RUNNER_SECRET_EMPTY": "",
+            "RUNNER_SECRET_K": "key-123",
+            "RUNNER_SECRET_K_HOSTS": "agent.example.com",
+        }
+    )
+    assert settings.redact("key-123 at agent.example.com") == "[redacted] at agent.example.com"
+
+
+# --- review finding N3: a very short secret value is refused at startup --------------------
+
+
+def test_short_secret_values_are_refused_by_name_only() -> None:
+    for value in ("Q", "Zq7#Zq7"):
+        with pytest.raises(ConfigError) as info:
+            Settings.from_env({"RUNNER_SECRET_PIN": value})
+        message = str(info.value)
+        assert "RUNNER_SECRET_PIN" in message
+        assert "8 characters" in message
+        assert value not in message.replace("RUNNER_SECRET_PIN", "")
+    # Eight characters or more, an empty value (unset) and host lists are fine.
+    settings = Settings.from_env(
+        {
+            "RUNNER_SECRET_PIN": "12345678",
+            "RUNNER_SECRET_EMPTY": "",
+            "RUNNER_SECRET_PIN_HOSTS": "a.example.com",
+        }
+    )
+    assert settings.secret("RUNNER_SECRET_PIN") == "12345678"

@@ -11,13 +11,14 @@ uv sync
 ## Before opening a pull request
 
 ```sh
+uv lock --check
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy src
 uv run pytest -q
 ```
 
-All four must pass on Python 3.12 and 3.13; CI runs them on both. To check the other version locally without touching `.venv`, point uv at a second environment outside the repository, for example `UV_PROJECT_ENVIRONMENT=../venv-py312 uv run --python 3.12 pytest -q`.
+All five must pass on Python 3.12 and 3.13; CI runs them on both. `uv lock --check` fails when `uv.lock` no longer matches `pyproject.toml`; run `uv lock` after changing dependencies. The build backend is pinned too: a hatchling upgrade changes `[build-system] requires` and every entry of `[tool.uv] build-constraint-dependencies` (hatchling and its dependencies) together, followed by `uv lock`. GitHub Actions are pinned by full commit SHA with the version as a comment, and `setup-uv` by uv version, the same uv as the Docker build image. To check the other version locally without touching `.venv`, point uv at a second environment outside the repository, for example `UV_PROJECT_ENVIRONMENT=../venv-py312 uv run --python 3.12 pytest -q`.
 
 CI also runs the Compose quickstart from the README. Run it before a change to the container, the server or the CLI:
 

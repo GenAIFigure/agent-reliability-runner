@@ -21,13 +21,17 @@ early instead of finishing one case before the next starts.
 
 Cancelling a running run stops starting trials and cancels the trials in
 flight; those are not recorded. The score of a cancelled run covers the
-recorded trials only, and its gate is not evaluated.
+recorded trials only, and its gate is not evaluated. A cancel accepted with
+202 always ends the run cancelled, also when it arrives while the final score
+is computed; once the run is terminal a cancel is refused (409).
 
 A run ends failed, without a gate verdict, when none of its trials produced
 an answer (every trial errored or timed out: NO_ANSWER_ERROR), or when it
 runs longer than ``settings.max_run_seconds`` (RUN_TIME_ERROR; the trials in
 flight are cancelled). At most ``settings.max_queued_runs`` runs wait in the
-queue; submit raises QueueFullError beyond that.
+queue; reserve() and submit raise QueueFullError beyond that. A submission
+reserves its slot before it is validated (reserve), so a full queue refuses
+it before any pattern or schema is compiled.
 
 Every trial detail is redacted (settings.redact) and cut to
 MAX_DETAIL_CHARS in one place, ``RunManager._record``, before it is stored.
@@ -76,6 +80,7 @@ __all__ = [
     "JunitLayout",
     "NotTerminalError",
     "QueueFullError",
+    "Reservation",
     "RunManager",
     "SpecStorageError",
     "TerminalError",
@@ -111,6 +116,27 @@ class SpecStorageError(ValueError):
     """The spec cannot be stored as JSON and read back unchanged."""
 
 
+class Reservation:
+    """A queue slot held by one submission from before its validation until it is queued.
+
+    Taken with RunManager.reserve(); release() gives the slot back and does
+    nothing once the run was queued or the slot was already released, so it
+    can sit in a ``finally`` of every submit path (rejection, cancellation).
+    """
+
+    def __init__(self, manager: RunManager) -> None:
+        self._manager: RunManager | None = manager
+
+    @property
+    def held(self) -> bool:
+        return self._manager is not None
+
+    def release(self) -> None:
+        manager, self._manager = self._manager, None
+        if manager is not None:
+            manager._reserved -= 1
+
+
 # --- submit-time checks ------------------------------------------------------------
 
 
@@ -123,16 +149,18 @@ async def validate_for_submit(spec: RunSpec, settings: Settings, pool: EvalPool)
         await validate_target_for_submit(spec.target, settings, pool=pool)
     except ValueError as exc:
         raise ValueError(f"target: {exc}") from None
+    # With the target, an HTTP checker is also refused when it may not receive
+    # output of a target that uses secrets (checkers.validate_checker_for_submit).
     if spec.checker is not None:
         try:
-            await validate_checker_for_submit(spec.checker, settings, pool=pool)
+            await validate_checker_for_submit(spec.checker, settings, pool=pool, target=spec.target)
         except ValueError as exc:
             raise ValueError(f"checker: {exc}") from None
     for case in spec.cases:
         if case.checker is None:
             continue
         try:
-            await validate_checker_for_submit(case.checker, settings, pool=pool)
+            await validate_checker_for_submit(case.checker, settings, pool=pool, target=spec.target)
         except ValueError as exc:
             raise ValueError(f"case {case.id}: checker: {exc}") from None
 
@@ -199,7 +227,9 @@ async def run_trial(
         output = await call_target(
             spec.target, case, trial, settings, client, spec.timeout_s, pool=pool
         )
-        passed, detail = await check(checker, case, trial, output, settings, client, pool=pool)
+        passed, detail = await check(
+            checker, case, trial, output, settings, client, pool=pool, target=spec.target
+        )
     except TrialFailure as exc:
         return exc.outcome, exc.detail
     except CheckerError as exc:
@@ -268,7 +298,16 @@ def build_junit(row: RunRow, trials: Sequence[TrialView], layout: JunitLayout = 
     spec = RunSpec.model_validate_json(row.spec_json)
     # A run without recorded trials still gets a report, with empty suites.
     score = _score(row.status, spec, trials)
-    return to_junit_xml(row.name, score, _by_case(spec, trials), layout=layout)
+    # The run status and error go in as well: a failed or cancelled run must
+    # not read as green to a CI system that only looks at the XML.
+    return to_junit_xml(
+        row.name,
+        score,
+        _by_case(spec, trials),
+        layout=layout,
+        run_status=row.status,
+        run_error=row.error,
+    )
 
 
 class RunManager:
@@ -288,26 +327,47 @@ class RunManager:
         self._queue: deque[str] = deque()
         self._states: dict[str, _RunState] = {}
         self._active: set[str] = set()
-        # Submits between the queue check and the queue append.
-        self._submitting = 0
+        # Queue slots held by submissions that are not queued yet (validation,
+        # storage); they count as waiting runs.
+        self._reserved = 0
         self._closing = False
 
     # --- public API ----------------------------------------------------------------
 
-    async def submit(self, spec: RunSpec) -> RunCreated:
-        """Store and queue a run. Raises SpecStorageError and QueueFullError."""
-        spec_json = spec_json_for_storage(spec)
+    def reserve(self) -> Reservation:
+        """Hold a queue slot for one submission. Raises QueueFullError.
+
+        Taken before any expensive check of the spec, so a full queue answers
+        at once and the number of submissions being validated is bounded by
+        the free run slots plus RUNNER_MAX_QUEUED_RUNS. Runs queued, runs
+        being submitted and held reservations all count as waiting.
+        """
         free = self._settings.max_active_runs - len(self._active)
-        waiting = len(self._queue) + self._submitting
-        if waiting >= max(free, 0) + self._settings.max_queued_runs:
+        waiting = len(self._queue) + self._reserved
+        if self._closing or waiting >= max(free, 0) + self._settings.max_queued_runs:
             raise QueueFullError
-        run_id = secrets.token_hex(16)
-        total = len(spec.cases) * spec.n
-        self._submitting += 1
+        self._reserved += 1
+        return Reservation(self)
+
+    async def submit(self, spec: RunSpec, reservation: Reservation | None = None) -> RunCreated:
+        """Store and queue a run. Raises SpecStorageError and QueueFullError.
+
+        ``reservation`` is the slot taken with reserve() before validation;
+        without one a slot is reserved here. The slot is turned into the
+        queue entry, or released when storing fails.
+        """
+        if reservation is None or not reservation.held:
+            reservation = self.reserve()
         try:
+            spec_json = spec_json_for_storage(spec)
+            run_id = secrets.token_hex(16)
+            total = len(spec.cases) * spec.n
             await self._store.create_run(run_id, spec.name, spec_json, total, utc_now())
-        finally:
-            self._submitting -= 1
+        except BaseException:
+            reservation.release()
+            raise
+        # From reservation to queue entry without an await in between.
+        reservation.release()
         self._states[run_id] = _RunState(id=run_id, spec=spec)
         self._queue.append(run_id)
         log.info("run %s queued: %d cases, n=%d, %d trials", run_id, len(spec.cases), spec.n, total)
@@ -468,6 +528,15 @@ class RunManager:
         error: str | None,
         gate: GateValue | None = None,
     ) -> None:
+        # A cancel accepted while the run was finalising (final score loading
+        # and the gate run off the event loop) wins: the run ends cancelled,
+        # without a verdict. The check and the in-memory status change below
+        # run without an await in between, and cancel() reads and writes the
+        # status the same way, so on the event loop they cannot interleave:
+        # either the cancel came first and is honoured here, or this status
+        # is terminal first and the cancel answers TerminalError (409).
+        if state.cancel_requested and status is not RunStatus.CANCELLED:
+            status, error, gate = RunStatus.CANCELLED, None, None
         await self._set_status(state, status, error, gate)
         counts = state.counts
         log.info(

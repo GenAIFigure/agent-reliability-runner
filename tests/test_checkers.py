@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -10,6 +11,7 @@ import pytest
 import pytest_asyncio
 
 from reliability_runner.checkers import (
+    OUTPUT_NOT_SENT_DETAIL,
     CheckerError,
     check,
     json_equal,
@@ -20,8 +22,10 @@ from reliability_runner.evalpool import EvalPool
 from reliability_runner.models import (
     Case,
     Checker,
+    CommandTarget,
     EqualsChecker,
     HttpChecker,
+    HttpTarget,
     JsonSchemaChecker,
     RegexChecker,
 )
@@ -35,9 +39,14 @@ CASE = Case(id="change_address", input={"task": "move to Ghent"})
 POOL: EvalPool
 
 
-def settings(**kw: Any) -> Settings:
-    environ = {"RUNNER_SECRET_KEY": SECRET, "RUNNER_SECRET_KEY_HOSTS": "127.0.0.1"}
+def settings(server: Any = None, **kw: Any) -> Settings:
+    """Settings for the local test server. With ``server`` the secret is bound to
+    its origin (127.0.0.1 on its port) and may go over its cleartext http."""
+    hosts = f"127.0.0.1:{server.port}" if server is not None else "127.0.0.1"
+    environ = {"RUNNER_SECRET_KEY": SECRET, "RUNNER_SECRET_KEY_HOSTS": hosts}
     environ.update(kw.pop("environ", {}))
+    if server is not None:
+        kw.setdefault("allow_http_secrets", True)
     return Settings(allow_private_networks=True, environ=environ, **kw)
 
 
@@ -287,7 +296,7 @@ def http_checker(base: str, **kw: Any) -> HttpChecker:
 
 async def test_http_checker_pass_and_payload(http_server: Any, client: httpx.AsyncClient) -> None:
     checker = http_checker(http_server.base, headers_from_env={"X-Api-Key": "RUNNER_SECRET_KEY"})
-    assert await run(checker, "good", client, trial=2) == (True, None)
+    assert await run(checker, "good", client, trial=2, s=settings(http_server)) == (True, None)
     seen = http_server.requests[0]
     assert seen.body == {
         "case_id": "change_address",
@@ -566,7 +575,7 @@ async def test_http_checker_secret_not_bound_to_the_host(
     with pytest.raises(ValueError, match="not bound to this host") as info:
         await validate(checker, s)
     assert SECRET not in str(info.value)
-    await validate(checker, settings())
+    await validate(checker, settings(http_server))
     with pytest.raises(ValueError, match="RUNNER_SECRET_MISSING is not set"):
         await validate(
             http_checker(http_server.base, bearer_token_env="RUNNER_SECRET_MISSING"), settings()
@@ -582,3 +591,326 @@ async def test_http_checker_reason_masks_secrets(
     assert passed is False
     assert detail is not None
     assert detail.startswith("[redacted]")
+
+
+# --- review round 2: credential forwarding, payload budget, redaction, schema data ----------
+
+
+async def test_output_holding_a_secret_is_never_forwarded(
+    http_server: Any, client: httpx.AsyncClient
+) -> None:
+    # An approved target echoed its credential; the judge must not receive it.
+    for output in (f"the key is {SECRET}", {"headers": {"x-api-key": SECRET}}, [1, SECRET]):
+        with pytest.raises(CheckerError) as info:
+            await run(http_checker(http_server.base), output, client)
+        assert SECRET not in info.value.detail
+    assert http_server.requests == []
+
+
+async def test_checker_payload_over_the_budget_is_refused_before_sending(
+    http_server: Any, client: httpx.AsyncClient
+) -> None:
+    # Ten references to one 1000-character string: small in memory, 10 kB encoded.
+    output = ["x" * 1000] * 10
+    with pytest.raises(CheckerError, match="larger than 4096 bytes"):
+        await run(
+            http_checker(http_server.base), output, client, s=settings(max_response_bytes=4096)
+        )
+    assert http_server.requests == []
+
+
+async def test_http_checker_reason_masks_short_secrets(
+    http_server: Any, client: httpx.AsyncClient
+) -> None:
+    s = settings(environ={"RUNNER_SECRET_ZZ": "zzz"})
+    passed, detail = await run(http_checker(http_server.base), "bad", client, s=s)
+    assert passed is False
+    assert detail is not None
+    assert "zzz" not in detail
+    assert detail == "wrong answer [redacted]"
+
+
+@pytest.mark.parametrize("keyword", ["const", "enum", "examples", "default"])
+async def test_schema_data_values_are_not_schemas(keyword: str, client: httpx.AsyncClient) -> None:
+    literal: Any = {"pattern": "[", "patternProperties": {"(": {}}}
+    value = [literal] if keyword in ("enum", "examples") else literal
+    checker = JsonSchemaChecker(json_schema={keyword: value})
+    await validate(checker, Settings(environ={}))
+    assert (await run(checker, literal, client))[0] is True
+
+
+async def test_schema_data_values_are_not_schemas_in_draft_7(client: httpx.AsyncClient) -> None:
+    checker = JsonSchemaChecker(
+        json_schema={
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "properties": {"a": {"const": {"pattern": "["}}},
+            "definitions": {
+                "d": {"enum": [{"unevaluatedProperties": False, "patternProperties": {}}]}
+            },
+        }
+    )
+    await validate(checker, Settings(environ={}))
+    assert (await run(checker, {"a": {"pattern": "["}}, client))[0] is True
+
+
+AGENT_URL = "https://agent.example.com/run"
+JUDGE_URL = "https://judge.example.com/check"
+
+
+def forwarding_settings(**kw: Any) -> Settings:
+    environ = {
+        "RUNNER_SECRET_AGENT": "agent-key-123",
+        "RUNNER_SECRET_AGENT_HOSTS": "agent.example.com",
+        "RUNNER_SECRET_SHARED": "shared-key-456",
+        "RUNNER_SECRET_SHARED_HOSTS": "agent.example.com, judge.example.com",
+        "RUNNER_SECRET_LOCAL": "local-key-789",
+    }
+    environ.update(kw.pop("environ", {}))
+    return Settings(environ=environ, **kw)
+
+
+@pytest.mark.parametrize(
+    ("target", "refused"),
+    [
+        (HttpTarget(url=AGENT_URL), None),
+        (HttpTarget(url=AGENT_URL, bearer_token_env="RUNNER_SECRET_SHARED"), None),
+        (HttpTarget(url=AGENT_URL, bearer_token_env="RUNNER_SECRET_AGENT"), "RUNNER_SECRET_AGENT"),
+        (
+            HttpTarget(
+                url=AGENT_URL,
+                headers_from_env={"X-A": "RUNNER_SECRET_SHARED", "X-B": "RUNNER_SECRET_AGENT"},
+            ),
+            "RUNNER_SECRET_AGENT",
+        ),
+        (CommandTarget(argv=["agent"]), None),
+        (CommandTarget(argv=["agent"], env_from=["RUNNER_SECRET_SHARED"]), None),
+        (CommandTarget(argv=["agent"], env_from=["RUNNER_SECRET_LOCAL"]), "RUNNER_SECRET_LOCAL"),
+    ],
+)
+async def test_checker_must_be_allowed_for_every_secret_the_target_uses(
+    target: Any, refused: str | None
+) -> None:
+    s = forwarding_settings()
+    checker = HttpChecker(url=JUDGE_URL)
+    if refused is None:
+        await validate_checker_for_submit(checker, s, pool=POOL, target=target)
+        return
+    with pytest.raises(ValueError, match=f"the target uses {refused}, which is not bound") as info:
+        await validate_checker_for_submit(checker, s, pool=POOL, target=target)
+    assert "judge.example.com:443" in str(info.value)
+    for value in ("agent-key-123", "shared-key-456", "local-key-789"):
+        assert value not in str(info.value)
+    # Without the target the rule cannot apply (callers that do not pass it yet).
+    await validate_checker_for_submit(checker, s, pool=POOL)
+
+
+async def test_forwarding_over_http_needs_allow_http_secrets() -> None:
+    environ = {"RUNNER_SECRET_SHARED_HOSTS": "agent.example.com, judge.example.com:80"}
+    target = HttpTarget(url=AGENT_URL, bearer_token_env="RUNNER_SECRET_SHARED")
+    checker = HttpChecker(url="http://judge.example.com/check")
+    with pytest.raises(ValueError, match="only sent over https"):
+        await validate_checker_for_submit(
+            checker, forwarding_settings(environ=environ), pool=POOL, target=target
+        )
+    await validate_checker_for_submit(
+        checker,
+        forwarding_settings(environ=environ, allow_http_secrets=True),
+        pool=POOL,
+        target=target,
+    )
+
+
+async def test_forwarding_refused_at_run_time(http_server: Any, client: httpx.AsyncClient) -> None:
+    # The target is the local server on 127.0.0.1; the judge is the same server
+    # reached as "localhost", another origin the secret is not bound to.
+    s = settings(http_server)
+    target = HttpTarget(url=f"{http_server.base}/echo", bearer_token_env="RUNNER_SECRET_KEY")
+    judge = HttpChecker(url=f"http://localhost:{http_server.port}/checker")
+    with pytest.raises(CheckerError, match="the target uses RUNNER_SECRET_KEY, which is not bound"):
+        await check(judge, CASE, 0, "good", s, client, pool=POOL, target=target)
+    assert http_server.requests == []
+    # A judge on the bound origin receives the output.
+    same = HttpChecker(url=f"{http_server.base}/checker")
+    assert await check(same, CASE, 0, "good", s, client, pool=POOL, target=target) == (True, None)
+    assert len(http_server.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("value", "output"),
+    [
+        ('quote"and\\slash', {"answer": 'see quote"and\\slash here'}),  # escaped in JSON
+        ("line\nbreak", ["line\nbreak"]),
+        ("424242", {"n": 424242}),  # a number, not a string
+        ("k3y", {"k3y": 1}),  # an object key
+        ("ünï-cödé", "ünï-cödé"),
+    ],
+)
+async def test_secret_in_any_part_of_the_output_is_not_forwarded(
+    http_server: Any, client: httpx.AsyncClient, value: str, output: Any
+) -> None:
+    s = settings(environ={"RUNNER_SECRET_OTHER": value})
+    with pytest.raises(CheckerError) as info:
+        await run(http_checker(http_server.base), output, client, s=s)
+    assert info.value.detail == OUTPUT_NOT_SENT_DETAIL
+    assert http_server.requests == []
+
+
+async def test_expanded_output_stops_encoding_at_the_budget(
+    http_server: Any, client: httpx.AsyncClient
+) -> None:
+    # 2**40 copies of one string if encoded in full; the encoder stops at the budget.
+    output: Any = "x" * 64
+    for _ in range(40):
+        output = [output, output]
+    started = time.monotonic()
+    with pytest.raises(CheckerError, match="the output is larger than 1048576 bytes"):
+        await run(http_checker(http_server.base), output, client)
+    assert time.monotonic() - started < 10
+    assert http_server.requests == []
+
+
+async def test_checker_payload_is_encoded_off_the_event_loop(
+    http_server: Any, client: httpx.AsyncClient
+) -> None:
+    # Two million small tokens before the 4 MB budget stops the encoder: long
+    # enough to show up as a gap if the encoding ran on the event loop.
+    output = [1] * 3_000_000
+    budget = settings(max_response_bytes=4 * 1_048_576)
+    with Ticker() as ticker, pytest.raises(CheckerError, match="the output is larger than"):
+        await run(http_checker(http_server.base), output, client, s=budget)
+    assert ticker.ticks > 5
+    assert ticker.max_gap < 0.25
+
+
+async def test_payload_within_the_budget_is_sent_unchanged(
+    http_server: Any, client: httpx.AsyncClient
+) -> None:
+    output = {"text": "ünï", "list": [1, 2.5, True, None]}
+    # The local judge does not know this output and answers without "pass".
+    with pytest.raises(CheckerError, match='boolean "pass"'):
+        await run(http_checker(http_server.base), output, client)
+    assert http_server.requests[0].body == {
+        "case_id": CASE.id,
+        "trial": 0,
+        "input": CASE.input,
+        "output": output,
+    }
+
+
+# Compiles for longer than the pool time limit (see test_slow_regex_in_a_schema...).
+SLOW = "((((a{100}){100}){100}){100})"
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"$defs": {"a": {"pattern": SLOW}}},
+        {"prefixItems": [{"pattern": SLOW}]},
+        {"dependentSchemas": {"a": {"properties": {"b": {"pattern": SLOW}}}}},
+        {"if": {"patternProperties": {SLOW: {}}}},
+        {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "dependencies": {"a": {"pattern": SLOW}},
+        },
+        {"$schema": "http://json-schema.org/draft-07/schema#", "items": [{"pattern": SLOW}]},
+    ],
+)
+async def test_patterns_in_schema_positions_are_still_checked(schema: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="JSON Schema check timed out"):
+        await validate(JsonSchemaChecker(json_schema=schema), Settings(environ={}))
+
+
+# --- review finding N2: the wait for a free worker is bounded only at submit time ----------
+
+BURN = {"pattern": r"^(a|aa)+$", "text": "a" * 60 + "b"}
+
+
+async def test_trials_wait_for_a_worker_under_heavy_load(client: httpx.AsyncClient) -> None:
+    # One run keeps every worker busy with backtracking regexes; the trials of
+    # four other runs must wait for a worker instead of ending as errors.
+    async with EvalPool(2, 0.5, wait_timeout_s=0.3) as pool:
+        stop = asyncio.Event()
+
+        async def burn() -> None:
+            while not stop.is_set():
+                # Timeouts and busy answers are part of the load.
+                with contextlib.suppress(Exception):
+                    await pool.run("regex_match", BURN)
+
+        burners = [asyncio.create_task(burn()) for _ in range(10)]
+        await asyncio.sleep(0.3)
+        checker = RegexChecker(pattern=r"\d+")
+        trials = [
+            check(checker, CASE, trial, "order 42", settings(), client, pool=pool)
+            for _run in range(4)
+            for trial in range(8)
+        ]
+        results = await asyncio.gather(*trials, return_exceptions=True)
+        stop.set()
+        await asyncio.gather(*burners)
+    kinds: dict[str, int] = {}
+    for result in results:
+        name = type(result).__name__ if isinstance(result, BaseException) else "passed"
+        kinds[name] = kinds.get(name, 0) + 1
+    assert kinds == {"passed": 32}, [str(r) for r in results if isinstance(r, BaseException)][:2]
+
+
+# --- review finding N1: a local $ref into a non-schema location is still checked ----------
+
+
+@pytest.mark.parametrize(
+    ("schema", "message"),
+    [
+        (
+            {
+                "x": {"patternProperties": {"^(a+)+$": {}}},
+                "allOf": [{"$ref": "#/x"}],
+                "unevaluatedProperties": False,
+            },
+            "unevaluatedProperties",
+        ),
+        ({"x": {"pattern": "["}, "$ref": "#/x"}, "invalid JSON Schema"),
+        ({"x": {"y": {"pattern": "["}}, "$dynamicRef": "#/x/y"}, "invalid JSON Schema"),
+        ({"x": [{"a/b": {"pattern": "["}}], "$ref": "#/x/0/a~1b"}, "invalid JSON Schema"),
+        ({"x%25": {"pattern": "["}, "$ref": "#/x%2525"}, "invalid JSON Schema"),
+        # Followed through a chain and a cycle of references.
+        ({"x": {"$ref": "#/y"}, "y": {"$ref": "#/x", "pattern": "["}, "$ref": "#/x"}, "invalid"),
+        (
+            {
+                "$id": "https://schemas.example.com/root",
+                "$defs": {"d": {"$id": "inner", "x": {"pattern": "["}}},
+                "$ref": "inner#/x",
+            },
+            "invalid JSON Schema",
+        ),
+        (
+            {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "properties": {"a": {"$ref": "#/x"}},
+                "x": {"pattern": "["},
+            },
+            "invalid JSON Schema",
+        ),
+    ],
+)
+async def test_schema_reached_through_a_local_ref_is_checked(
+    schema: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        await validate(JsonSchemaChecker(json_schema=schema), Settings(environ={}))
+
+
+async def test_slow_pattern_reached_through_a_local_ref_is_checked() -> None:
+    schema = {"x": {"pattern": SLOW}, "$ref": "#/x"}
+    with pytest.raises(ValueError, match="JSON Schema check timed out"):
+        await validate(JsonSchemaChecker(json_schema=schema), Settings(environ={}))
+
+
+async def test_data_value_without_a_ref_to_it_is_still_accepted(client: httpx.AsyncClient) -> None:
+    checker = JsonSchemaChecker(json_schema={"const": {"pattern": "["}})
+    await validate(checker, Settings(environ={}))
+    ref_to_schema = JsonSchemaChecker(
+        json_schema={"$defs": {"s": {"type": "string"}}, "x": {"const": 1}, "$ref": "#/$defs/s"}
+    )
+    await validate(ref_to_schema, Settings(environ={}))
+    assert (await run(ref_to_schema, "text", client))[0] is True

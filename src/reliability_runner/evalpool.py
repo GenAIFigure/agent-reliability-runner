@@ -13,7 +13,15 @@ in a pool of long-lived worker processes with a hard wall-clock limit:
 - a worker that passes the limit, or whose caller is cancelled, is terminated
   (SIGTERM, then SIGKILL), reaped and replaced in the background, and the
   caller gets EvalTimeout;
-- a worker that dies gives EvalError and is replaced the same way.
+- a worker that dies gives EvalError and is replaced the same way;
+- a replacement that cannot start (the worker does not report ready, the
+  OS refuses a pipe or a process, or no thread can be started to do the
+  work) is retried with a growing pause, so the pool regains its size once
+  the OS recovers;
+- a caller waits at most ``wait_timeout_s`` for a free worker and then gets
+  EvalBusy (an EvalTimeout); a caller that passes ``bounded=False`` (a trial,
+  which is bounded by the run time limit and cancellation instead) waits
+  until a worker is free.
 
 Workers write no files and need no temporary directory, so they run under a
 read-only root file system as a non-root user. Workers ignore SIGINT and exit
@@ -35,6 +43,7 @@ import pickle
 import signal
 import threading
 import time
+import urllib.parse
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -77,6 +86,8 @@ _TERM_WAIT_S = 0.2
 _KILL_WAIT_S = 5.0
 # Longest pause between attempts to start a replacement worker.
 _MAX_RESTART_DELAY_S = 5.0
+# Default longest wait for a free worker, as a multiple of the time limit.
+WAIT_TIMEOUT_FACTOR = 4.0
 
 
 class EvalError(Exception):
@@ -85,6 +96,10 @@ class EvalError(Exception):
 
 class EvalTimeout(EvalError):
     """The evaluation passed the pool's time limit; its worker was replaced."""
+
+
+class EvalBusy(EvalTimeout):
+    """No worker became free within the wait limit; nothing was evaluated."""
 
 
 @dataclass(eq=False)
@@ -149,21 +164,35 @@ class EvalPool:
     Use ``await start()`` once, ``await run(task, payload)`` from any number
     of coroutines (at most ``workers`` run at a time, the rest wait), and
     ``await close()`` at shutdown. ``run`` raises EvalTimeout past
-    ``timeout_s``, EvalError when the worker dies or the pool is closed,
+    ``timeout_s``, EvalBusy (an EvalTimeout) when no worker is free within
+    ``wait_timeout_s`` (default WAIT_TIMEOUT_FACTOR times ``timeout_s``;
+    not with ``bounded=False``),
+    EvalError when the worker dies or the pool is closed,
     TooManyMatches for a JSONPath with too many matches, and ValueError for
     input the task rejects (an invalid regex, schema or path). Messages never
     quote the payload.
     """
 
     def __init__(
-        self, workers: int, timeout_s: float, *, start_timeout_s: float = START_TIMEOUT_S
+        self,
+        workers: int,
+        timeout_s: float,
+        *,
+        start_timeout_s: float = START_TIMEOUT_S,
+        wait_timeout_s: float | None = None,
     ) -> None:
         if workers < 1:
             raise ValueError("workers must be at least 1")
         if timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
+        if wait_timeout_s is not None and wait_timeout_s <= 0:
+            raise ValueError("wait_timeout_s must be positive")
         self.workers = workers
         self.timeout_s = float(timeout_s)
+        # Longest wait of one caller for a free worker.
+        self.wait_timeout_s = (
+            WAIT_TIMEOUT_FACTOR * self.timeout_s if wait_timeout_s is None else wait_timeout_s
+        )
         self._start_timeout_s = start_timeout_s
         self._ctx = multiprocessing.get_context("spawn")
         # One exchange per worker, plus starting and reaping workers, so a
@@ -289,18 +318,31 @@ class EvalPool:
             worker.conn.close()
 
     def _spawn(self) -> _Worker:
-        """Start one worker and wait until it is ready. Blocks; runs in a pool thread."""
-        parent_conn, child_conn = self._ctx.Pipe(duplex=True)
-        process = self._ctx.Process(
-            target=_worker_main, args=(child_conn,), name="reliability-eval", daemon=True
-        )
-        with self._lock:
-            if self._closed:
-                parent_conn.close()
-                child_conn.close()
-                raise EvalError("evaluation pool is closed")
-            process.start()
-            self._processes.add(process)
+        """Start one worker and wait until it is ready. Blocks; runs in a pool thread.
+
+        Raises EvalError when the worker cannot start, also when the OS
+        refuses the pipe or the process (OSError, for example too many open
+        files or processes); every resource created so far is closed first.
+        """
+        try:
+            parent_conn, child_conn = self._ctx.Pipe(duplex=True)
+        except OSError:
+            raise EvalError("evaluation worker did not start: no pipe") from None
+        try:
+            process = self._ctx.Process(
+                target=_worker_main, args=(child_conn,), name="reliability-eval", daemon=True
+            )
+            with self._lock:
+                if self._closed:
+                    raise EvalError("evaluation pool is closed")
+                process.start()
+                self._processes.add(process)
+        except BaseException as exc:
+            parent_conn.close()
+            child_conn.close()
+            if isinstance(exc, OSError):
+                raise EvalError("evaluation worker did not start: no process") from None
+            raise
         child_conn.close()
         deadline = time.monotonic() + self._start_timeout_s
         try:
@@ -324,11 +366,27 @@ class EvalPool:
 
     # --- running tasks -----------------------------------------------------------
 
-    async def run(self, task: str, payload: Any) -> Any:
-        """Run ``task`` on ``payload`` in a worker and return its result."""
+    async def run(
+        self,
+        task: str,
+        payload: Any,
+        *,
+        wait_timeout_s: float | None = None,
+        bounded: bool = True,
+    ) -> Any:
+        """Run ``task`` on ``payload`` in a worker and return its result.
+
+        Waits at most ``wait_timeout_s`` (default: the pool's
+        ``wait_timeout_s``) for a free worker, then raises EvalBusy. With
+        ``bounded=False`` it waits until a worker is free, however long that
+        takes; the caller bounds the wait by cancelling. Submit-time checks
+        use the bounded wait, trials the unbounded one, so heavy load from
+        one run delays the trials of other runs but does not fail them.
+        """
         if task not in TASKS:
             raise ValueError("unknown evaluation task")
-        worker = await self._acquire()
+        limit = self.wait_timeout_s if wait_timeout_s is None else wait_timeout_s
+        worker = await self._acquire(limit if bounded else None)
         loop = asyncio.get_running_loop()
         try:
             future = loop.run_in_executor(
@@ -373,13 +431,24 @@ class EvalPool:
     def _timeout_error(self) -> EvalTimeout:
         return EvalTimeout(f"evaluation took longer than {self.timeout_s:g} s")
 
-    async def _acquire(self) -> _Worker:
+    async def _acquire(self, wait_timeout_s: float | None) -> _Worker:
+        """A free, live worker. ``wait_timeout_s`` None waits without a limit."""
         if not self._started or self._idle is None:
             raise EvalError("evaluation pool is not started")
+        loop = asyncio.get_running_loop()
+        deadline = None if wait_timeout_s is None else loop.time() + wait_timeout_s
         while True:
             if self._closed:
                 raise EvalError("evaluation pool is closed")
-            worker = await self._idle.get()
+            try:
+                # Cancelling a Queue.get never loses an item: a worker put
+                # back after the timeout stays queued for the next caller.
+                async with asyncio.timeout_at(deadline):
+                    worker = await self._idle.get()
+            except TimeoutError:
+                raise EvalBusy(
+                    f"no evaluation worker was free within {wait_timeout_s:g} s"
+                ) from None
             if worker is None or self._closed:
                 self._idle.put_nowait(None)
                 raise EvalError("evaluation pool is closed")
@@ -408,8 +477,25 @@ class EvalPool:
         task.add_done_callback(self._tasks.discard)
 
     async def _replace(self, old: _Worker, future: asyncio.Future[Any] | None) -> None:
+        """Reap ``old`` and start a worker in its place, retrying until the pool closes.
+
+        OSError, EvalError and RuntimeError (for example "can't start new
+        thread" when the executor cannot add a thread) are retried with a
+        pause that doubles from 0.1 s up to _MAX_RESTART_DELAY_S, so a
+        transient shortage never loses a worker for good.
+        """
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(self._threads, self._stop_processes, [old.process])
+        delay = 0.1
+        while True:
+            try:
+                await loop.run_in_executor(self._threads, self._stop_processes, [old.process])
+                break
+            except RuntimeError:
+                if self._closed:
+                    return  # close() stops every process
+                log.warning("no thread to reap an evaluation worker; retrying in %.1f s", delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, _MAX_RESTART_DELAY_S)
         if future is not None:
             # The exchange thread returns once the worker is gone.
             await asyncio.wait({future})
@@ -422,7 +508,7 @@ class EvalPool:
         while not self._closed:
             try:
                 worker = await loop.run_in_executor(self._threads, self._spawn)
-            except EvalError:
+            except (EvalError, OSError, RuntimeError):
                 if self._closed:
                     return
                 log.warning("evaluation worker did not start; retrying in %.1f s", delay)
@@ -611,17 +697,149 @@ def _dialect(schema: Mapping[str, Any]) -> type[jsonschema.protocols.Validator]:
     raise ValueError("unsupported $schema (use draft-07 or 2020-12)")
 
 
-def _contains_key(node: Any, key: str) -> bool:
-    if isinstance(node, dict):
-        return key in node or any(_contains_key(value, key) for value in node.values())
-    if isinstance(node, list):
-        return any(_contains_key(item, key) for item in node)
-    return False
+# Keywords whose values hold subschemas, per dialect. Every other keyword
+# value (const, enum, default, examples, required, unknown annotations and
+# so on) is instance data or a plain value, never walked as a schema.
+_ONE_SUBSCHEMA = {
+    "2020-12": frozenset(
+        {
+            "additionalProperties",
+            "propertyNames",
+            "items",
+            "contains",
+            "not",
+            "if",
+            "then",
+            "else",
+            "unevaluatedItems",
+            "unevaluatedProperties",
+            "contentSchema",
+        }
+    ),
+    "7": frozenset(
+        {
+            "additionalItems",
+            "additionalProperties",
+            "propertyNames",
+            "items",
+            "contains",
+            "not",
+            "if",
+            "then",
+            "else",
+        }
+    ),
+}
+_SUBSCHEMA_LIST = {
+    "2020-12": frozenset({"allOf", "anyOf", "oneOf", "prefixItems"}),
+    # Draft 7 "items" may also be a list of schemas.
+    "7": frozenset({"allOf", "anyOf", "oneOf", "items"}),
+}
+_SUBSCHEMA_MAP = {
+    # "definitions" is not a 2020-12 keyword, but "$ref": "#/definitions/x"
+    # still resolves into it, so its members are treated as schemas.
+    "2020-12": frozenset(
+        {"properties", "patternProperties", "dependentSchemas", "$defs", "definitions"}
+    ),
+    # Draft 7 "dependencies" maps to a schema or to a list of property names.
+    "7": frozenset({"properties", "patternProperties", "definitions", "dependencies"}),
+}
 
 
-def _compile_schema_patterns(node: Any) -> None:
-    """Compile every ``pattern`` and ``patternProperties`` regex in a schema."""
-    if isinstance(node, dict):
+def _dialect_name(cls: type[jsonschema.protocols.Validator]) -> str:
+    return "7" if cls is jsonschema.Draft7Validator else "2020-12"
+
+
+_REF_KEYWORDS = ("$ref", "$dynamicRef")
+
+
+def _json_pointer(document: Any, fragment: str) -> Any:
+    """The value at JSON pointer ``fragment`` (percent-decoded, without "#"), or None."""
+    if fragment == "":
+        return document
+    if not fragment.startswith("/"):
+        return None  # a plain-name anchor; see _subschemas
+    node = document
+    for part in fragment[1:].split("/"):
+        part = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(node, dict) and part in node:
+            node = node[part]
+        elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+            node = node[int(part)]
+        else:
+            return None
+    return node
+
+
+def _subschemas(root: Any, dialect: str) -> Iterator[dict[str, Any]]:
+    """``root`` and every subschema the validator can reach from it.
+
+    Follows schema keywords and, since a reference makes its target a schema
+    wherever it sits (also under a non-schema key such as "x"), the JSON
+    pointer of every ``$ref`` and ``$dynamicRef`` into this document or one
+    of its embedded ``$id`` resources. Each object is visited once, so
+    reference cycles end. Plain-name anchors are not followed: the validator
+    only finds anchors in schema positions, which this walk visits anyway.
+    A reference to another document is not followed; with retrieval off it
+    cannot resolve and the check errors at trial time.
+    """
+    seen: set[int] = set()
+    resources: dict[str, Any] = {}
+    # (node, base URI, the resource a fragment-only reference points into)
+    stack: list[tuple[Any, str, Any]] = [(root, "", root)]
+    # (absolute URI or "" for the current resource, fragment, base, resource)
+    pending: list[tuple[str, str, str, Any]] = []
+
+    def follow(uri: str, fragment: str, base: str, resource: Any) -> bool:
+        if uri:
+            target = resources.get(uri)
+            if target is None:
+                return False
+            base, resource = uri, target
+        found = _json_pointer(resource, fragment)
+        if found is not None:
+            stack.append((found, base, resource))
+        return True
+
+    while True:
+        while stack:
+            current, base, resource = stack.pop()
+            if not isinstance(current, dict) or id(current) in seen:
+                continue  # true, false, a value check_schema refused, or seen
+            seen.add(id(current))
+            ident = current.get("$id")
+            # A draft 7 "$id" of "#name" is an anchor, not a new base URI.
+            if isinstance(ident, str) and not (dialect == "7" and ident.startswith("#")):
+                base = urllib.parse.urldefrag(urllib.parse.urljoin(base, ident)).url
+                resource = current
+                resources.setdefault(base, current)
+            yield current
+            for key, value in current.items():
+                if key in _ONE_SUBSCHEMA[dialect]:
+                    stack.append((value, base, resource))
+                if key in _SUBSCHEMA_LIST[dialect] and isinstance(value, list):
+                    stack.extend((item, base, resource) for item in value)
+                if key in _SUBSCHEMA_MAP[dialect] and isinstance(value, dict):
+                    stack.extend((item, base, resource) for item in value.values())
+                if key in _REF_KEYWORDS and isinstance(value, str):
+                    uri, fragment = urllib.parse.urldefrag(urllib.parse.urljoin(base, value))
+                    if uri == base:
+                        uri = ""
+                    fragment = urllib.parse.unquote(fragment)
+                    if not follow(uri, fragment, base, resource):
+                        pending.append((uri, fragment, base, resource))
+        # A reference to an embedded resource seen later in the walk.
+        waiting, pending = pending, []
+        for item in waiting:
+            if not follow(*item):
+                pending.append(item)
+        if not stack:
+            return
+
+
+def _compile_schema_patterns(schema: dict[str, Any], dialect: str) -> None:
+    """Compile every ``pattern`` and ``patternProperties`` regex in a schema position."""
+    for node in _subschemas(schema, dialect):
         pattern = node.get("pattern")
         if isinstance(pattern, str):
             _compile_regex(pattern, False)
@@ -629,11 +847,6 @@ def _compile_schema_patterns(node: Any) -> None:
         if isinstance(pattern_properties, dict):
             for key in pattern_properties:
                 _compile_regex(key, False)
-        for value in node.values():
-            _compile_schema_patterns(value)
-    elif isinstance(node, list):
-        for item in node:
-            _compile_schema_patterns(item)
 
 
 def _schema_class(schema: dict[str, Any]) -> type[jsonschema.protocols.Validator]:
@@ -645,14 +858,16 @@ def _schema_class(schema: dict[str, Any]) -> type[jsonschema.protocols.Validator
         base.check_schema(schema)
     except jsonschema.exceptions.SchemaError as exc:
         raise ValueError(f"invalid JSON Schema at {_pointer(exc.path)}: {exc.validator}") from None
-    if _contains_key(schema, "unevaluatedProperties") and _contains_key(
-        schema, "patternProperties"
+    dialect = _dialect_name(base)
+    nodes = list(_subschemas(schema, dialect))
+    if any("unevaluatedProperties" in node for node in nodes) and any(
+        "patternProperties" in node for node in nodes
     ):
         # jsonschema evaluates patternProperties for unevaluatedProperties with
         # the re module directly, not through the keyword replacements above.
         raise ValueError("unevaluatedProperties together with patternProperties is not supported")
     try:
-        _compile_schema_patterns(schema)
+        _compile_schema_patterns(schema, dialect)
     except ValueError as exc:
         raise ValueError(f"invalid JSON Schema: {exc}") from None
     return _safe_validator_class(base)

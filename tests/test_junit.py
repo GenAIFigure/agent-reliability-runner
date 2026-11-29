@@ -6,7 +6,7 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
-from reliability_runner.junit import GATE_SUITE, to_junit_xml
+from reliability_runner.junit import GATE_SUITE, RUN_SUITE, to_junit_xml
 from reliability_runner.matrix import parse_row
 from reliability_runner.metrics import score_outcomes, wilson_interval
 from reliability_runner.models import (
@@ -14,6 +14,7 @@ from reliability_runner.models import (
     ErrorPolicy,
     Gate,
     Outcome,
+    RunStatus,
     ScoreResult,
     TrialView,
 )
@@ -316,3 +317,53 @@ def test_invalid_xml_characters_are_replaced_and_details_cut() -> None:
     assert failure is not None and error is not None
     assert failure.attrib["message"] == "bad?byte?[0m"
     assert len(error.attrib["message"]) == MAX_DETAIL_CHARS
+
+
+# --- run status (review finding 12) -----------------------------------------------------
+
+
+@pytest.mark.parametrize("layout", ["cases", "trials"])
+def test_failed_run_has_a_run_level_error(layout: str) -> None:
+    data = to_junit_xml(
+        "run",
+        _score(None),
+        TRIALS,
+        layout=layout,  # type: ignore[arg-type]
+        run_status=RunStatus.FAILED,
+        run_error="run exceeded RUNNER_MAX_RUN_SECONDS",
+    )
+    root = _parse(data)
+    suite = root.find(f"testsuite[@name='{RUN_SUITE}']")
+    assert suite is not None
+    assert _totals(suite) == ("1", "0", "1")
+    assert _props(suite) == {"status": "failed"}
+    error = suite.find("testcase[@name='status']/error")
+    assert error is not None
+    assert error.attrib == {
+        "type": "failed",
+        "message": "run failed: run exceeded RUNNER_MAX_RUN_SECONDS",
+    }
+    # The run error is counted in the root totals next to the trial errors.
+    trial_errors = 2 if layout == "trials" else 0
+    assert int(root.attrib["errors"]) == trial_errors + 1
+
+
+@pytest.mark.parametrize("layout", ["cases", "trials"])
+def test_cancelled_run_has_a_cancellation_error(layout: str) -> None:
+    data = to_junit_xml(
+        "run",
+        _score(None),
+        TRIALS,
+        layout=layout,  # type: ignore[arg-type]
+        run_status=RunStatus.CANCELLED,
+    )
+    error = _parse(data).find(f"testsuite[@name='{RUN_SUITE}']/testcase/error")
+    assert error is not None
+    assert error.attrib == {"type": "cancelled", "message": "run cancelled"}
+
+
+def test_completed_run_or_matrix_has_no_run_suite() -> None:
+    for status in (None, RunStatus.COMPLETED):
+        root = _parse(to_junit_xml("run", _score(None), TRIALS, run_status=status))
+        assert root.find(f"testsuite[@name='{RUN_SUITE}']") is None
+        assert root.attrib["errors"] == "0"

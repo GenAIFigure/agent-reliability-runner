@@ -20,6 +20,13 @@ attribute is the trial duration in seconds, left out when it is unknown.
 With a gate, both layouts end with a <testsuite name="(gate)"> (parentheses
 cannot occur in a case id) with one <testcase> per gate check, failing when
 the check is not ok; the failure message includes the reason.
+
+A run that did not complete (``run_status`` failed or cancelled) gets a
+<testsuite name="(run)"> with one <testcase name="status"> holding an
+<error type="failed"> or <error type="cancelled">, its message being the run
+status and, when there is one, the run error. The report therefore never
+reads as green for such a run, in either layout, even when every recorded
+trial passed. Its gate is not evaluated, so it has no gate suite.
 """
 
 from __future__ import annotations
@@ -34,15 +41,18 @@ from reliability_runner.models import (
     MAX_DETAIL_CHARS,
     CaseMetrics,
     Outcome,
+    RunStatus,
     ScoreResult,
     ThresholdResult,
     TrialView,
 )
 
-__all__ = ["GATE_SUITE", "to_junit_xml"]
+__all__ = ["GATE_SUITE", "RUN_SUITE", "to_junit_xml"]
 
 # Name of the gate suite; the case id pattern cannot produce it.
 GATE_SUITE = "(gate)"
+# Name of the suite that reports a run that did not complete; same rule.
+RUN_SUITE = "(run)"
 
 _LETTER = {
     Outcome.PASSED: "P",
@@ -166,11 +176,23 @@ def _trials_suite(
     return tests, failures, errors
 
 
+def _run_suite(root: ET.Element, run_status: RunStatus, run_error: str | None) -> None:
+    suite = ET.SubElement(root, "testsuite", name=RUN_SUITE)
+    _add_properties(suite, [("status", run_status.value)])
+    testcase = ET.SubElement(suite, "testcase", name="status", classname=RUN_SUITE)
+    message = f"run {run_status.value}" + (f": {run_error}" if run_error else "")
+    ET.SubElement(testcase, "error", type=run_status.value, message=_detail(message, ""))
+    _set_totals(suite, 1, 0, 1)
+
+
 def to_junit_xml(
     run_name: str,
     score: ScoreResult,
     trials: Mapping[str, Sequence[TrialView]] | None,
     layout: Literal["cases", "trials"] = "cases",
+    *,
+    run_status: RunStatus | None = None,
+    run_error: str | None = None,
 ) -> bytes:
     """Render the score as JUnit XML (UTF-8, with an XML declaration).
 
@@ -178,6 +200,10 @@ def to_junit_xml(
     TrialView.trial. With layout "cases" it may be None (no outcome string is
     written). Layout "trials" needs it and raises ValueError without it.
     Trials of a case id that is not in the score are ignored.
+
+    ``run_status`` is the status of the run the score belongs to; None (an
+    imported matrix) and completed add nothing. Any other status adds the
+    run suite with an error naming the status and ``run_error``.
     """
     if layout not in ("cases", "trials"):
         raise ValueError(f"unknown layout {layout!r}: use cases or trials")
@@ -219,6 +245,11 @@ def to_junit_xml(
         _set_totals(suite, len(score.gate.checks), failures, 0)
         total_tests += len(score.gate.checks)
         total_failures += failures
+
+    if run_status is not None and run_status is not RunStatus.COMPLETED:
+        _run_suite(root, run_status, run_error)
+        total_tests += 1
+        total_errors += 1
 
     _set_totals(root, total_tests, total_failures, total_errors)
     ET.indent(root)

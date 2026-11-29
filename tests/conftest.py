@@ -44,11 +44,14 @@ class LocalServer:
 
     base: str
     requests: list[Recorded] = field(default_factory=list)
+    port: int = 0
 
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = False
+    # Listen backlog for tests that open many connections at once.
+    request_queue_size = 64
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), _Handler)
@@ -101,6 +104,13 @@ class _Handler(BaseHTTPRequestHandler):
 
         if path == "/echo":
             self._send(200, json.dumps({"received": body, "headers": headers}).encode())
+        elif path == "/cookie":
+            # Sets a session cookie, as a login endpoint of a target would.
+            self._send(
+                200,
+                json.dumps({"headers": headers}).encode(),
+                Set_Cookie="session=trial-session-1; Path=/",
+            )
         elif path == "/big":
             self._send(200, b'"' + b"x" * (int(query["n"]) - 2) + b'"')
         elif path == "/big-stream":
@@ -177,7 +187,7 @@ def http_server() -> Iterator[LocalServer]:
     thread.daemon = True
     thread.start()
     port = server.server_address[1]
-    local = LocalServer(base=f"http://127.0.0.1:{port}", requests=server.records)
+    local = LocalServer(base=f"http://127.0.0.1:{port}", requests=server.records, port=port)
     try:
         yield local
     finally:

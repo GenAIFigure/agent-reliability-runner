@@ -38,8 +38,22 @@ dev = [
 ]
 
 [build-system]
-requires = ["hatchling>=1.26"]
+# Exact, with the backend's own dependencies fixed in [tool.uv] below, so a
+# rebuild of the same commit runs the same build code.
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
+
+[tool.uv]
+# Versions installed into the isolated build environment of this project
+# (hatchling 1.33.0 and its dependencies). uv records them in uv.lock.
+build-constraint-dependencies = [
+    "hatchling==1.33.0",
+    "packaging==26.4",
+    "pathspec==1.1.1",
+    "pluggy==1.7.0",
+    "tomlkit==0.15.3",
+    "trove-classifiers==2026.9.21.13",
+]
 
 [tool.hatch.version]
 path = "src/reliability_runner/__init__.py"

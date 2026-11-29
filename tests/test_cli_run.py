@@ -3,12 +3,16 @@ ports; poll retries, signals, overrides and the serve anonymous rule."""
 
 from __future__ import annotations
 
+import argparse
+import asyncio
+import gzip
 import json
 import os
 import signal
 import subprocess
 import sys
 import time
+import tracemalloc
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from pathlib import Path
@@ -16,11 +20,14 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI, Response
 from servers import make_settings, serve, spec_for, stub
 
 from reliability_runner import cli
 from reliability_runner.app import create_app
 from reliability_runner.cli import main
+from reliability_runner.matrix import score_request
+from reliability_runner.models import ScoreRequest
 
 TOKEN = "cli-token-0123456789abcdef"
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
@@ -498,3 +505,385 @@ def _wait_terminal(base: str, run_id: str) -> str:
         if status in {"completed", "cancelled", "failed"} or time.monotonic() > deadline:
             return status
         time.sleep(0.05)
+
+
+@pytest.mark.usefixtures("local_env")
+def test_local_mode_pass_rate_lower_min_1_exits_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Review finding 14: the local run raised ZeroDivisionError out of main().
+    gate = {"scope": "every_case", "thresholds": [{"metric": "pass_rate_lower", "min": 1}]}
+    path = tmp_path / "spec.json"
+    path.write_text(json.dumps(spec_for("http://127.0.0.1:9/agent", gate=gate)))
+    assert main(["run", str(path)]) == 2
+    assert "pass_rate_lower >= 1 can never pass" in capsys.readouterr().err
+
+
+# --- review finding 4: a malformed API token never reaches stderr ---------------------------
+
+SYNTHETIC_SECRET = "synthetic-secret-value-4711"
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        f"{SYNTHETIC_SECRET}\n",
+        f"{SYNTHETIC_SECRET}\r\nX-Injected: 1",
+        f"{SYNTHETIC_SECRET} trailing",
+        f"\t{SYNTHETIC_SECRET}",
+        f"{SYNTHETIC_SECRET}\x7f",
+        f"{SYNTHETIC_SECRET}\x1b[2J",
+        f"{SYNTHETIC_SECRET}é",
+    ],
+)
+def test_malformed_token_is_refused_without_echo(
+    token: str,
+    server: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "spec.json"
+    path.write_text(json.dumps(spec_for("http://127.0.0.1:9/agent", n=1, k=[1])))
+    monkeypatch.setenv("RUNNER_API_TOKEN", token)
+    code = main(["run", str(path), "--server", server])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert SYNTHETIC_SECRET not in captured.err + captured.out
+    assert "RUNNER_API_TOKEN" in captured.err
+
+
+def test_transport_error_text_is_not_printed(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A transport exception may quote request headers; only its class name is shown.
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.LocalProtocolError(f"Illegal header value b'Bearer {SYNTHETIC_SECRET}'")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://runner")
+    with client, pytest.raises(cli.CliError) as raised:
+        cli._call(client, "POST", "/runs", 202, {})
+    assert SYNTHETIC_SECRET not in str(raised.value)
+    assert "LocalProtocolError" in str(raised.value)
+
+
+# --- review finding 11: the terminal view must match the submitted spec ---------------------
+
+
+def _fake_runner(view: dict[str, Any]) -> FastAPI:
+    """A server that accepts any run and answers ``view`` for it, with no trials."""
+    app = FastAPI()
+
+    @app.post("/runs", status_code=202)
+    async def submit() -> dict[str, Any]:
+        return {"id": view["id"], "status": "queued"}
+
+    @app.get("/runs/{run_id}")
+    async def get_run(run_id: str) -> dict[str, Any]:
+        return view
+
+    @app.get("/runs/{run_id}/trials")
+    async def get_trials(run_id: str) -> list[Any]:
+        return []
+
+    return app
+
+
+# Short poll and deadline: a view that never turns terminal must not stall the test.
+_FAKE_ARGS = ["--poll", "0.05", "--wait-timeout", "5", "--server"]
+
+
+def _gated_view(**changes: Any) -> dict[str, Any]:
+    gate = {"thresholds": [{"metric": "pass_rate", "min": 0.9}]}
+    request = ScoreRequest.model_validate({"matrix": {"a": "PF"}, "k": [1], "gate": gate})
+    score = score_request(request).model_dump(mode="json")
+    view: dict[str, Any] = {
+        "id": "f" * 32,
+        "name": "test",
+        "status": "completed",
+        "created_at": "2026-11-29T00:00:00Z",
+        "updated_at": "2026-11-29T00:00:01Z",
+        "error": None,
+        "trials_total": 2,
+        "trials_done": 2,
+        "score": score,
+        "gate": "fail",
+    }
+    view.update(changes)
+    return view
+
+
+def _one_case_spec(tmp_path: Path, gated: bool) -> str:
+    spec = spec_for("http://127.0.0.1:9/agent", n=2, k=[1])
+    spec["cases"] = [{"id": "a", "input": {}, "checker": {"type": "equals", "value": 1}}]
+    if gated:
+        spec["gate"] = {"thresholds": [{"metric": "pass_rate", "min": 0.9}]}
+    path = tmp_path / "spec.json"
+    path.write_text(json.dumps(spec))
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"gate": None},
+        {"gate": "maybe"},
+        {"gate": "pass"},
+        {"score": None},
+        {"trials_done": 1},
+        {"status": "finished"},
+    ],
+    ids=["null", "unknown", "contradicts-score", "no-score", "trials-missing", "status"],
+)
+def test_inconsistent_gated_view_exits_2(
+    changes: dict[str, Any], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    view = _gated_view(**changes)
+    with serve(_fake_runner(view)) as served:
+        code = main(["run", _one_case_spec(tmp_path, True), *_FAKE_ARGS, served.base])
+    assert code == 2, capsys.readouterr()
+
+
+def test_missing_verdict_on_gated_view_exits_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    view = _gated_view()
+    del view["gate"]
+    with serve(_fake_runner(view)) as served:
+        code = main(["run", _one_case_spec(tmp_path, True), *_FAKE_ARGS, served.base])
+    assert code == 2, capsys.readouterr()
+
+
+def test_verdict_without_submitted_gate_exits_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with serve(_fake_runner(_gated_view())) as served:
+        code = main(["run", _one_case_spec(tmp_path, False), *_FAKE_ARGS, served.base])
+    assert code == 2, capsys.readouterr()
+
+
+def test_consistent_gated_view_exits_1(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    with serve(_fake_runner(_gated_view())) as served:
+        code = main(["run", _one_case_spec(tmp_path, True), *_FAKE_ARGS, served.base])
+    assert code == 1, capsys.readouterr()
+
+
+# --- review finding 16: --wait-timeout is a wall-clock deadline ------------------------------
+
+
+class _FakeClock:
+    """Replaces time.monotonic and time.sleep in the CLI: sleeping advances the clock."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.pauses: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.pauses.append(seconds)
+        self.now += max(seconds, 0.0)
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
+    fake = _FakeClock()
+    monkeypatch.setattr(cli.time, "monotonic", fake.monotonic)
+    monkeypatch.setattr(cli.time, "sleep", fake.sleep)
+    return fake
+
+
+RUNNING = {"status": "running", "trials_done": 0, "trials_total": 1}
+DONE = {"status": "completed", "trials_done": 1, "trials_total": 1}
+
+
+def test_long_poll_interval_does_not_outlive_the_deadline(clock: _FakeClock) -> None:
+    # The review's case: 1 s timeout, 60 s poll interval, completion at 60 s.
+    seen: list[str] = []
+    answers = [httpx.Response(200, json=RUNNING), httpx.Response(200, json=DONE)]
+    with _mock_client(answers, seen) as client, pytest.raises(cli.CliError) as raised:
+        cli._wait_for_run(client, "abc", 60.0, 1.0)
+    assert "did not finish within 1 s; cancel was sent" in str(raised.value)
+    assert clock.pauses == [1.0]
+    assert seen == ["GET /runs/abc", "POST /runs/abc/cancel"]
+
+
+def test_poll_retries_stop_at_the_deadline(clock: _FakeClock) -> None:
+    seen: list[str] = []
+    with _mock_client([], seen) as client, pytest.raises(cli.CliError) as raised:
+        cli._wait_for_run(client, "abc", 1.0, 3.0)
+    assert "did not finish within 3 s; cancel was sent" in str(raised.value)
+    assert sum(clock.pauses) <= 3.0
+    assert seen[-1] == "POST /runs/abc/cancel"
+
+
+def test_result_that_arrives_after_the_deadline_is_refused(clock: _FakeClock) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(f"{request.method} {request.url.path}")
+        if request.method == "POST":
+            return httpx.Response(409, json={"detail": "the run has already finished"})
+        clock.now += 5.0  # the answer takes five seconds
+        return httpx.Response(200, json=DONE)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://runner")
+    with client, pytest.raises(cli.CliError, match="did not finish within 2 s"):
+        cli._wait_for_run(client, "abc", 1.0, 2.0)
+
+
+def test_oversized_status_answer_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(cli, "_MAX_VIEW_BYTES", 1000, raising=False)
+    padded = {**DONE, "pad": "x" * 5000}
+    seen: list[str] = []
+    answers = [httpx.Response(200, json=padded)]
+    with _mock_client(answers, seen) as client, pytest.raises(cli.CliError, match="1000 bytes"):
+        cli._wait_for_run(client, "abc", 1.0, 60.0)
+
+
+def _report_runner(trials_pad: int, junit_pad: int) -> FastAPI:
+    app = _fake_runner(_gated_view())
+    app.router.routes = [
+        r for r in app.router.routes if getattr(r, "path", "") != "/runs/{run_id}/trials"
+    ]
+
+    @app.get("/runs/{run_id}/trials")
+    async def get_trials(run_id: str) -> list[Any]:
+        detail = "d" * trials_pad
+        return [
+            {"case_id": "a", "trial": 0, "outcome": "failed", "detail": detail, "duration_ms": 1}
+        ]
+
+    @app.get("/runs/{run_id}/junit.xml")
+    async def get_junit(run_id: str) -> Response:
+        return Response(content=b"<testsuites>" + b" " * junit_pad + b"</testsuites>")
+
+    return app
+
+
+def test_oversized_report_answers_are_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "_MAX_TRIALS_BYTES", 2000, raising=False)
+    monkeypatch.setattr(cli, "_MAX_JUNIT_BYTES", 2000, raising=False)
+    spec = _one_case_spec(tmp_path, True)
+    out = tmp_path / "report.xml"
+    with serve(_report_runner(trials_pad=5000, junit_pad=10)) as served:
+        code = main(["run", spec, *_FAKE_ARGS, served.base])
+    captured = capsys.readouterr()
+    # The trials only feed the failure details: the run result still counts.
+    assert code == 1, captured.err
+    assert "no failure details" in captured.err
+    assert "2000 bytes" in captured.err
+    with serve(_report_runner(trials_pad=1, junit_pad=5000)) as served:
+        code = main(["run", spec, *_FAKE_ARGS, served.base, "--junit", str(out)])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "2000 bytes" in captured.err
+    assert not out.exists()
+
+
+# --- review finding 16, local mode: --wait-timeout is a wall-clock deadline too -------------
+
+
+class _SlowManager:
+    """A RunManager stand-in: running, then completed ``finish_after`` seconds after start."""
+
+    def __init__(self, finish_after: float) -> None:
+        self.started = time.monotonic()
+        self.finish_after = finish_after
+        self.cancelled = False
+
+    async def view(self, run_id: str) -> Any:
+        if self.cancelled:
+            status = cli.RunStatus.CANCELLED
+        elif time.monotonic() - self.started >= self.finish_after:
+            status = cli.RunStatus.COMPLETED
+        else:
+            status = cli.RunStatus.RUNNING
+        data = {"status": status.value, "trials_done": 0, "trials_total": 1}
+
+        class _View:
+            def __init__(self) -> None:
+                self.status = status
+
+            def model_dump(self, **_: Any) -> dict[str, Any]:
+                return data
+
+        return _View()
+
+    async def cancel(self, run_id: str) -> None:
+        self.cancelled = True
+
+
+def test_local_wait_stops_at_the_deadline() -> None:
+    manager = _SlowManager(finish_after=1.0)
+    args = argparse.Namespace(wait_timeout=0.2, poll=3.0)
+    started = time.monotonic()
+
+    async def wait() -> Any:
+        return await cli._wait_local(manager, "abc", args, asyncio.Event())  # type: ignore[arg-type]
+
+    with pytest.raises(cli.CliError, match=r"did not finish within 0\.2 s"):
+        asyncio.run(wait())
+    elapsed = time.monotonic() - started
+    assert manager.cancelled
+    assert elapsed < 0.9, elapsed
+
+
+def test_local_result_seen_after_the_deadline_is_refused() -> None:
+    class _LateManager(_SlowManager):
+        async def view(self, run_id: str) -> Any:
+            await asyncio.sleep(0.3)  # the view takes longer than the whole wait
+            return await super().view(run_id)
+
+    manager = _LateManager(finish_after=0.0)
+    args = argparse.Namespace(wait_timeout=0.2, poll=1.0)
+    with pytest.raises(cli.CliError, match=r"did not finish within 0\.2 s"):
+        asyncio.run(cli._wait_local(manager, "abc", args, asyncio.Event()))  # type: ignore[arg-type]
+
+
+# --- review finding N7: answers are counted as received, never decompressed -----------------
+
+
+def test_compressed_answer_is_refused_without_decompressing() -> None:
+    bomb = gzip.compress(b"\0" * (64 * 1024 * 1024), mtime=0)  # about 64 KiB on the wire
+    seen: list[str | None] = []
+
+    class _Wire(httpx.SyncByteStream):
+        # A stream as from the network: httpx does not read it in advance.
+        def __iter__(self) -> Iterator[bytes]:
+            yield bomb
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("accept-encoding"))
+        return httpx.Response(200, stream=_Wire(), headers={"content-encoding": "gzip"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://runner")
+    tracemalloc.start()
+    try:
+        with client, pytest.raises(cli.CliError, match="compressed"):
+            cli._fetch(client, "GET", "/runs/abc", limit=1_000_000, wall_s=10.0)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert seen == ["identity"]
+    assert peak < 8 * 1024 * 1024, peak
+
+
+def test_plain_answer_is_counted_as_received() -> None:
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("accept-encoding"))
+        return httpx.Response(200, content=b"x" * 2000)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), base_url="http://runner")
+    with client:
+        answer = cli._fetch(client, "GET", "/runs/abc", limit=2000, wall_s=10.0)
+        assert answer.content == b"x" * 2000
+        with pytest.raises(cli.CliError, match="more than 1999 bytes"):
+            cli._fetch(client, "GET", "/runs/abc", limit=1999, wall_s=10.0)
+    assert seen == ["identity", "identity"]

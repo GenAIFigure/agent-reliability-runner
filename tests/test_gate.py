@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pytest
@@ -10,7 +11,7 @@ from pydantic import ValidationError
 from reliability_runner.gate import EXCLUDED_METRIC, evaluate_gate, threshold_ok
 from reliability_runner.matrix import parse_row
 from reliability_runner.metrics import Z95, score_outcomes, wilson_interval
-from reliability_runner.models import ErrorPolicy, Gate, ScoreResult
+from reliability_runner.models import ErrorPolicy, Gate, RunSpec, ScoreResult
 
 V1 = {
     "check_order_status": "PPPPP",
@@ -335,3 +336,49 @@ def test_ok_checks_have_no_reason() -> None:
     assert score.gate is not None
     assert score.gate.checks[0].ok
     assert score.gate.checks[0].reason is None
+
+
+# --- review finding 14: pass_rate_lower reachability in the run spec -------------------
+
+
+def _lower_spec(n: int, minimum: float) -> dict[str, Any]:
+    return {
+        "target": {"type": "http", "url": "http://127.0.0.1:9/agent"},
+        "checker": {"type": "equals", "value": 1},
+        "cases": [{"id": "a", "input": {}}],
+        "n": n,
+        "k": [1],
+        "gate": {
+            "scope": "every_case",
+            "thresholds": [{"metric": "pass_rate_lower", "min": minimum}],
+        },
+    }
+
+
+def test_pass_rate_lower_min_1_is_refused_not_a_crash() -> None:
+    with pytest.raises(ValidationError, match="pass_rate_lower >= 1 can never pass"):
+        RunSpec.model_validate(_lower_spec(200, 1))
+    with pytest.raises(ValidationError, match="pass_rate_lower >= 1 can never pass"):
+        RunSpec.model_validate(_lower_spec(1, 1.0))
+
+
+@pytest.mark.parametrize("n", [1, 5, 10, 37, 200])
+def test_pass_rate_lower_boundary_agrees_with_the_gate(n: int) -> None:
+    # The best lower bound of n trials is accepted and passes the gate on n passes.
+    best = n / (n + Z95 * Z95)
+    spec = RunSpec.model_validate(_lower_spec(n, best))
+    assert spec.gate is not None
+    score = _score({"a": "P" * n}, spec.gate.model_dump(), k=[1])
+    assert score.gate is not None and score.gate.result == "pass"
+    # Just above it is refused, and the n it names is accepted.
+    above = best + 1e-9
+    with pytest.raises(ValidationError, match=r"it needs n >= (\d+)") as info:
+        RunSpec.model_validate(_lower_spec(n, above))
+    match = re.search(r"it needs n >= (\d+)", str(info.value))
+    assert match is not None
+    need = int(match.group(1))
+    assert need == n + 1
+    if need <= 200:
+        RunSpec.model_validate(_lower_spec(need, above))
+        with pytest.raises(ValidationError):
+            RunSpec.model_validate(_lower_spec(need - 1, above))

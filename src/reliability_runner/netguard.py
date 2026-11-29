@@ -12,19 +12,25 @@ Every outbound call passes two checks:
    request somewhere else (DNS rebinding).
 
 ``make_client`` builds an httpx client on that backend that never follows
-redirects and ignores proxy and TLS settings from the environment.
-``post_json_limited`` sends one JSON POST and reads at most ``max_bytes`` of
-the response body.
+redirects, never stores or sends cookies, and ignores proxy and TLS settings
+from the environment. ``post_json_limited`` sends one JSON POST and reads at
+most ``max_bytes`` of the response body.
+
+Secrets (RUNNER_SECRET_*) are bound to origins: ``secret_value`` returns a
+value for an HTTP destination only when RUNNER_SECRET_<NAME>_HOSTS lists its
+host and port, and only over https unless RUNNER_ALLOW_HTTP_SECRETS is true.
 """
 
 from __future__ import annotations
 
 import asyncio
+import http.cookiejar
 import ipaddress
 import json
 import re
 import socket
 import ssl
+import urllib.request
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -44,7 +50,6 @@ _EXTRA_BLOCKED = [
     ipaddress.ip_network("100.64.0.0/10"),  # CGNAT shared address space
     ipaddress.ip_network("fc00::/7"),  # IPv6 unique local
     ipaddress.ip_network("64:ff9b::/96"),  # NAT64 well-known prefix
-    ipaddress.ip_network("64:ff9b:1::/48"),  # NAT64 local-use prefix
     ipaddress.ip_network("2002::/16"),  # 6to4
     ipaddress.ip_network("2001::/32"),  # Teredo
     ipaddress.ip_network("::/96"),  # IPv4-compatible (deprecated)
@@ -64,6 +69,11 @@ _METADATA = [
 # "This network" (RFC 791): never a valid destination; some stacks route
 # 0.x.y.z to the local host.
 _THIS_NETWORK = ipaddress.ip_network("0.0.0.0/8")
+
+# NAT64 local-use prefix (RFC 8215). Where the IPv4 address sits depends on
+# the prefix length the deployment chose, so the translated destination
+# cannot be checked here; the range is blocked in every mode.
+_NAT64_LOCAL_USE = ipaddress.ip_network("64:ff9b:1::/48")
 
 # Prefixes that embed an IPv4 address in the low 32 bits.
 _EMBEDS_IPV4 = [
@@ -163,6 +173,8 @@ def _always_blocked(ip: IPAddress) -> str | None:
         return "cloud metadata"
     if ip.is_link_local:
         return "link-local"
+    if isinstance(ip, ipaddress.IPv6Address) and ip in _NAT64_LOCAL_USE:
+        return "NAT64 local-use"
     if isinstance(ip, ipaddress.IPv4Address):
         if ip in _THIS_NETWORK:
             return "this-network"
@@ -197,11 +209,13 @@ def _embedded_ipv4(ip: ipaddress.IPv6Address) -> list[ipaddress.IPv4Address]:
 def blocked_reason(ip: IPAddress, allow_private: bool = False) -> str | None:
     """Return why ``ip`` may not be contacted, or None if it may.
 
-    Without ``allow_private`` only public unicast addresses pass. With it,
-    private, loopback and other special-use addresses pass, but link-local,
-    multicast, unspecified, 0.0.0.0/8 and cloud metadata addresses stay
-    blocked, also when embedded in an IPv4-mapped, NAT64, IPv4-compatible,
-    SIIT, 6to4 or Teredo address.
+    Without ``allow_private`` only public unicast addresses pass; IPv6
+    site-local fec0::/10 is refused although Python reports it as global.
+    With it, private, loopback, site-local and other special-use addresses
+    pass, but link-local, multicast, unspecified, 0.0.0.0/8, cloud metadata
+    and NAT64 local-use (64:ff9b:1::/48) addresses stay blocked, the first
+    five also when embedded in an IPv4-mapped, NAT64, IPv4-compatible, SIIT,
+    6to4 or Teredo address.
     """
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         inner = blocked_reason(ip.ipv4_mapped, allow_private)
@@ -215,6 +229,7 @@ def blocked_reason(ip: IPAddress, allow_private: bool = False) -> str | None:
         (ip.is_loopback, "loopback"),
         (ip.is_reserved, "reserved"),
         (ip.is_private, "private"),
+        (isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local, "site-local"),
         (any(ip in net for net in _EXTRA_BLOCKED if net.version == ip.version), "special-use"),
         (not ip.is_global, "not globally routable"),
     ]
@@ -376,6 +391,27 @@ class VettingBackend(httpcore.AsyncNetworkBackend):
         await self._inner.sleep(seconds)
 
 
+class _NoCookies(http.cookiejar.CookieJar):
+    """A cookie jar that never stores a cookie, so none is ever sent.
+
+    The outbound client is shared by every target, checker, trial and run;
+    a stored cookie from one call would be replayed on a later call to the
+    same site. Refusing to store (rather than clearing between calls) holds
+    under concurrency too.
+    """
+
+    def set_cookie(self, cookie: http.cookiejar.Cookie) -> None:
+        return None
+
+    def set_cookie_if_ok(
+        self, cookie: http.cookiejar.Cookie, request: urllib.request.Request
+    ) -> None:
+        return None
+
+    def extract_cookies(self, response: Any, request: urllib.request.Request) -> None:
+        return None
+
+
 def make_client(
     settings: Settings,
     resolver: Resolver | None = None,
@@ -386,9 +422,9 @@ def make_client(
     """httpx client for targets and checkers.
 
     Connects only to vetted addresses (private ones only when
-    ``settings.allow_private_networks``), follows no redirects, and ignores
-    proxy and certificate settings from the environment. ``inner_backend`` and
-    ``ssl_context`` exist for tests.
+    ``settings.allow_private_networks``), follows no redirects, never stores
+    or sends cookies, and ignores proxy and certificate settings from the
+    environment. ``inner_backend`` and ``ssl_context`` exist for tests.
     """
     transport = httpx.AsyncHTTPTransport(trust_env=False, retries=0)
     # httpx has no public hook for the network backend, so the pool is replaced
@@ -418,6 +454,7 @@ def make_client(
         timeout=httpx.Timeout(30.0),
         follow_redirects=False,
         trust_env=False,
+        cookies=_NoCookies(),
     )
 
 
@@ -439,27 +476,54 @@ def check_header_names(names: Iterable[str], has_bearer: bool) -> None:
             )
 
 
-def url_host(url: str) -> str:
-    """Host of ``url`` as the secret host binding compares it. Raises GuardError."""
-    return parse_endpoint(url, allow_private=True).host.lower()
+def url_endpoint(url: str) -> Endpoint:
+    """Scheme, host and port of ``url`` for the secret origin binding. Raises GuardError."""
+    return parse_endpoint(url, allow_private=True)
 
 
-def secret_value(settings: Settings, name: str, host: str | None) -> str:
-    """Value of the secret ``name`` for a destination ``host`` (None: a local program).
+def _origin_text(origin: Endpoint) -> str:
+    host = f"[{origin.host}]" if ":" in origin.host else origin.host
+    return f"{host}:{origin.port}"
+
+
+def origin_refusal(settings: Settings, name: str, origin: Endpoint) -> str | None:
+    """Why the secret ``name`` may not go to ``origin``, or None when it may.
+
+    The origin must be listed in RUNNER_SECRET_<NAME>_HOSTS (``host`` means
+    port 443, ``host:port`` that port), and the scheme must be https unless
+    ``settings.allow_http_secrets``. The text names the variable, never its value.
+    """
+    if not settings.secret_bound_to(name, origin.host, origin.port):
+        return (
+            f"environment variable {name} is not bound to this host and port "
+            f"({_origin_text(origin)}; list it in {name}_HOSTS as host for port 443 "
+            "or host:port)"
+        )
+    if origin.scheme != "https" and not settings.allow_http_secrets:
+        return (
+            f"environment variable {name} is only sent over https "
+            "(RUNNER_ALLOW_HTTP_SECRETS=true allows http)"
+        )
+    return None
+
+
+def secret_value(settings: Settings, name: str, origin: Endpoint | None) -> str:
+    """Value of the secret ``name`` for a destination ``origin`` (None: a local program).
 
     Raises SecretError naming the variable, never its value, when it is not
-    set, not bound to ``host`` through RUNNER_SECRET_<NAME>_HOSTS, or empty
-    (empty is refused for HTTP destinations only).
+    set, not bound to ``origin`` (see ``origin_refusal``), sent over http
+    without RUNNER_ALLOW_HTTP_SECRETS, or empty (empty is refused for HTTP
+    destinations only).
     """
-    value = settings.secret(name, host)
+    value = settings.secret(name)
     if value is None:
-        if settings.secret(name) is None:
-            raise SecretError(f"environment variable {name} is not set")
-        raise SecretError(
-            f"environment variable {name} is not bound to this host (list the host in {name}_HOSTS)"
-        )
-    if value == "" and host is not None:
-        raise SecretError(f"environment variable {name} is empty")
+        raise SecretError(f"environment variable {name} is not set")
+    if origin is not None:
+        refusal = origin_refusal(settings, name, origin)
+        if refusal is not None:
+            raise SecretError(refusal)
+        if value == "":
+            raise SecretError(f"environment variable {name} is empty")
     return value
 
 
@@ -479,32 +543,56 @@ def check_plain_headers(
             raise GuardError(f"header {name!r} has a value not allowed in an HTTP header")
 
 
-def check_secrets_for_submit(names: Iterable[str], settings: Settings, host: str | None) -> None:
+def check_secrets_for_submit(
+    names: Iterable[str], settings: Settings, origin: Endpoint | None
+) -> None:
     """Refuse a spec whose secrets this server cannot send. Raises GuardError (a ValueError)."""
     for name in names:
         try:
-            secret_value(settings, name, host)
+            secret_value(settings, name, origin)
         except SecretError as exc:
             raise GuardError(str(exc)) from None
+
+
+def check_forwarding(names: Iterable[str], settings: Settings, origin: Endpoint) -> None:
+    """Refuse to forward the output of a target that used the secrets ``names`` to ``origin``.
+
+    A target that received a secret can echo it in its answer, and the HTTP
+    checker receives that answer. So the checker origin must be allowed for
+    every secret the target used, by the same rule as a request carrying the
+    secret (``origin_refusal``). Raises GuardError naming the variable only.
+    """
+    for name in names:
+        if not settings.secret_bound_to(name, origin.host, origin.port):
+            raise GuardError(
+                f"the target uses {name}, which is not bound to the checker origin "
+                f"{_origin_text(origin)}, so its output is not forwarded (list the origin "
+                f"in {name}_HOSTS)"
+            )
+        if origin.scheme != "https" and not settings.allow_http_secrets:
+            raise GuardError(
+                f"the target uses {name}, which is only sent over https, so its output is "
+                "not forwarded to an http checker (RUNNER_ALLOW_HTTP_SECRETS=true allows http)"
+            )
 
 
 def secret_headers(
     headers_from_env: Mapping[str, str],
     bearer_token_env: str | None,
     settings: Settings,
-    host: str,
+    origin: Endpoint,
 ) -> dict[str, str]:
-    """Build request headers from RUNNER_SECRET_* variables for a request to ``host``.
+    """Build request headers from RUNNER_SECRET_* variables for a request to ``origin``.
 
-    A secret is only used when ``host`` is listed in its _HOSTS variable.
+    A secret is only used when ``origin`` is allowed for it (``origin_refusal``).
     Raises SecretError naming the variable when one is missing, not bound to
-    the host, empty or holds characters not allowed in a header value. Values
-    never enter a message.
+    the origin, refused over http, empty or holds characters not allowed in
+    a header value. Values never enter a message.
     """
     check_header_names(headers_from_env, bearer_token_env is not None)
     headers: dict[str, str] = {}
     for header, env_name in headers_from_env.items():
-        value = secret_value(settings, env_name, host)
+        value = secret_value(settings, env_name, origin)
         if not _HEADER_VALUE.fullmatch(value):
             raise SecretError(
                 f"environment variable {env_name} holds characters not allowed in an HTTP "
@@ -512,7 +600,7 @@ def secret_headers(
             )
         headers[header] = value
     if bearer_token_env is not None:
-        token = secret_value(settings, bearer_token_env, host)
+        token = secret_value(settings, bearer_token_env, origin)
         if not _HEADER_VALUE.fullmatch(token) or " " in token or "\t" in token:
             raise SecretError(
                 f"environment variable {bearer_token_env} holds characters not allowed in a "
@@ -537,6 +625,47 @@ def parse_json(data: bytes | str) -> Any:
         raise ValueError("JSON nesting is too deep") from None
 
 
+class PayloadTooLarge(ValueError):
+    """A request body would be larger than its byte budget; nothing was sent."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = max_bytes
+        super().__init__(f"request body larger than {max_bytes} bytes")
+
+
+@dataclass(frozen=True)
+class EncodedJSON:
+    """A JSON request body that is already encoded (see ``encode_json_limited``)."""
+
+    data: bytes
+
+
+_ENCODER = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def encode_json_limited(value: Any, max_bytes: int) -> str:
+    """Encode ``value`` as compact JSON, stopping once it passes ``max_bytes`` UTF-8 bytes.
+
+    The incremental encoder yields small pieces, so a value whose encoding
+    would be far larger than the budget (for example many references to one
+    subtree) costs at most about ``max_bytes`` of work and memory. Blocks the
+    caller: run it off the event loop for large values. Raises
+    PayloadTooLarge, or ValueError for a value that is not JSON serialisable.
+    """
+    parts: list[str] = []
+    size = 0
+    try:
+        for piece in _ENCODER.iterencode(value):
+            # ASCII pieces (the common case) have one byte per character.
+            size += len(piece) if piece.isascii() else len(piece.encode("utf-8"))
+            if size > max_bytes:
+                raise PayloadTooLarge(max_bytes)
+            parts.append(piece)
+    except (TypeError, RecursionError) as exc:
+        raise ValueError("value is not JSON serialisable") from exc
+    return "".join(parts)
+
+
 def dump_json(value: Any) -> bytes:
     """Serialise ``value`` as compact UTF-8 JSON. Raises ValueError for non-JSON values."""
     try:
@@ -559,6 +688,8 @@ async def post_json_limited(
 ) -> Any:
     """POST ``body`` as JSON to ``url`` and return the parsed JSON answer.
 
+    ``body`` is any JSON value, or an EncodedJSON whose bytes are sent as they are.
+
     The URL shape is checked first (``allow_private`` must match the client's
     setting; the client vets addresses again at connect time). The whole call,
     including reading the body, is bounded by ``timeout_s``. The body is read
@@ -571,7 +702,7 @@ async def post_json_limited(
     No message includes a header value.
     """
     check_url_shape(url, allow_private)
-    content = dump_json(body)
+    content = body.data if isinstance(body, EncodedJSON) else dump_json(body)
     request_headers = httpx.Headers(dict(headers))
     request_headers["Content-Type"] = "application/json"
     request_headers["Accept"] = "application/json"

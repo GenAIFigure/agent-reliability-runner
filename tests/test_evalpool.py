@@ -17,7 +17,13 @@ from typing import Any
 
 import pytest
 
-from reliability_runner.evalpool import EvalError, EvalPool, EvalTimeout
+from reliability_runner.evalpool import (
+    WAIT_TIMEOUT_FACTOR,
+    EvalBusy,
+    EvalError,
+    EvalPool,
+    EvalTimeout,
+)
 from reliability_runner.jsonpath import TooManyMatches
 
 # Catastrophic backtracking: runs far longer than any limit used here.
@@ -371,3 +377,101 @@ def test_validates_its_arguments() -> None:
         EvalPool(0, 1.0)
     with pytest.raises(ValueError):
         EvalPool(1, 0)
+
+
+# --- review round 2: replacement after OS errors (F10), bounded wait (F8) ----------------------
+
+
+class _FlakyContext:
+    """Multiprocessing context whose Pipe or Process.start fails ``failures`` times."""
+
+    def __init__(self, inner: Any, where: str, failures: int) -> None:
+        self._inner = inner
+        self._where = where
+        self.failures = failures
+
+    def _fail(self) -> bool:
+        if self.failures > 0:
+            self.failures -= 1
+            return True
+        return False
+
+    def Pipe(self, duplex: bool = True) -> Any:
+        if self._where == "pipe" and self._fail():
+            raise OSError(24, "Too many open files")
+        return self._inner.Pipe(duplex=duplex)
+
+    def Process(self, *args: Any, **kwargs: Any) -> Any:
+        process = self._inner.Process(*args, **kwargs)
+        if self._where == "start" and self._fail():
+
+            def start() -> None:
+                raise OSError(11, "Resource temporarily unavailable")
+
+            process.start = start
+        return process
+
+
+@pytest.mark.parametrize("where", ["pipe", "start"])
+async def test_one_worker_pool_recovers_after_a_transient_os_error(where: str) -> None:
+    async with EvalPool(1, 0.5) as pool:
+        pid = pool.worker_pids()[0]
+        flaky = _FlakyContext(pool._ctx, where, failures=2)
+        pool._ctx = flaky  # type: ignore[assignment]
+        os.kill(pid, signal.SIGKILL)
+        await asyncio.sleep(0.1)
+        # The dead worker is replaced; the first two attempts fail with OSError.
+        assert await asyncio.wait_for(pool.run("regex_match", QUICK), 15) is True
+        assert flaky.failures == 0
+        assert len(pool.worker_pids()) == 1
+
+
+async def test_waiting_for_a_busy_pool_is_bounded() -> None:
+    async with EvalPool(1, 5.0, wait_timeout_s=0.3) as pool:
+        assert pool.wait_timeout_s == 0.3
+        busy = asyncio.create_task(pool.run("regex_match", BURN))
+        await asyncio.sleep(0.2)
+        started = time.monotonic()
+        with pytest.raises(EvalBusy, match=r"no evaluation worker was free within 0\.3 s"):
+            await pool.run("regex_match", QUICK)
+        assert time.monotonic() - started < 1.5
+        # EvalBusy is an EvalTimeout, so callers that only know EvalTimeout still stop.
+        with pytest.raises(EvalTimeout):
+            await pool.run("regex_match", QUICK, wait_timeout_s=0.05)
+        busy.cancel()
+        await asyncio.gather(busy, return_exceptions=True)
+        # The worker given back after the timeouts is used by the next caller.
+        assert await pool.run("regex_match", QUICK, wait_timeout_s=10) is True
+
+
+def test_default_wait_is_a_multiple_of_the_time_limit() -> None:
+    assert EvalPool(1, 2.0).wait_timeout_s == WAIT_TIMEOUT_FACTOR * 2.0
+    with pytest.raises(ValueError, match="wait_timeout_s"):
+        EvalPool(1, 2.0, wait_timeout_s=0)
+
+
+# --- review finding F10, residual: no thread for a replacement is retried too ----------------
+
+
+@pytest.mark.parametrize("step", ["_stop_processes", "_spawn"])
+async def test_replacement_survives_no_new_thread(
+    step: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with EvalPool(1, 0.5) as pool:
+        pid = pool.worker_pids()[0]
+        submit = pool._threads.submit
+        failures = [2]
+
+        def flaky_submit(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+            if getattr(fn, "__name__", "") == step and failures[0] > 0:
+                failures[0] -= 1
+                raise RuntimeError("can't start new thread")
+            return submit(fn, *args, **kwargs)
+
+        monkeypatch.setattr(pool._threads, "submit", flaky_submit)
+        os.kill(pid, signal.SIGKILL)
+        await asyncio.sleep(0.1)
+        # The dead worker is replaced; the first two attempts find no thread.
+        assert await asyncio.wait_for(pool.run("regex_match", QUICK), 15) is True
+        assert failures[0] == 0
+        assert len(pool.worker_pids()) == 1

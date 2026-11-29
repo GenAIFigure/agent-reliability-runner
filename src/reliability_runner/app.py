@@ -3,7 +3,8 @@
 Endpoints:
 
 - POST /runs: submit a run spec (202 RunCreated; 422 when invalid; 429 when
-  RUNNER_MAX_QUEUED_RUNS runs already wait).
+  RUNNER_MAX_QUEUED_RUNS runs already wait, checked before the spec's
+  patterns and schemas are compiled).
 - GET /runs?limit=50: the newest runs, newest first (RunSummary list).
 - GET /runs/{id}: status and live score (RunView).
 - GET /runs/{id}/trials: the recorded trials in case order, then trial order.
@@ -395,20 +396,32 @@ def create_app(
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    queue_full = "the run queue is full (RUNNER_MAX_QUEUED_RUNS); try again later"
+
     @app.post("/runs", status_code=202)
     async def submit_run(spec: RunSpec, request: Request) -> RunCreated:
+        manager = manager_of(request)
+        # The queue slot comes first: a full queue answers 429 before the
+        # spec's patterns and schemas are compiled in the evaluation pool.
         try:
-            await validate_for_submit(spec, settings, request.app.state.pool)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from None
-        try:
-            return await manager_of(request).submit(spec)
-        except SpecStorageError as exc:
-            raise HTTPException(422, str(exc)) from None
+            reservation = manager.reserve()
         except QueueFullError:
-            raise HTTPException(
-                429, "the run queue is full (RUNNER_MAX_QUEUED_RUNS); try again later"
-            ) from None
+            raise HTTPException(429, queue_full) from None
+        try:
+            try:
+                await validate_for_submit(spec, settings, request.app.state.pool)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+            try:
+                return await manager.submit(spec, reservation)
+            except SpecStorageError as exc:
+                raise HTTPException(422, str(exc)) from None
+            except QueueFullError:
+                raise HTTPException(429, queue_full) from None
+        finally:
+            # Gives the slot back on a rejection or a cancelled request; does
+            # nothing once the run is queued.
+            reservation.release()
 
     @app.get("/runs")
     async def list_runs(
