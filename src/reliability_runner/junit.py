@@ -68,8 +68,11 @@ _LETTER = {
     Outcome.TIMED_OUT: "T",
 }
 
-# Characters that XML 1.0 does not allow, even escaped.
-_INVALID_XML = re.compile("[^\u0009\u000a\u000d -퟿-�\U00010000-\U0010ffff]")
+# Characters that XML 1.0 does not allow, even escaped: everything outside its Char
+# production, #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF].
+# The class spells each boundary as an escape, so the source holds no invisible,
+# private use or replacement character.
+_INVALID_XML = re.compile(r"[^\t\n\r\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]")
 
 
 def _clean(text: str) -> str:

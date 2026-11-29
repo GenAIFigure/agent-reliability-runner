@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Report vulnerabilities privately through GitHub private vulnerability reporting: open the repository's Security tab and choose "Report a vulnerability". Do not open a public issue, pull request or discussion for a security problem.
+Report vulnerabilities privately through GitHub private vulnerability reporting, with the [report form](https://github.com/GenAIFigure/agent-reliability-runner/security/advisories/new) (it needs a GitHub account), or with the "Report a vulnerability" button on the repository's security page. Do not open a public issue, pull request or discussion for a security problem.
 
 Include the affected version or commit, a description of the impact, and the steps or a minimal run spec or request that reproduces it.
 
@@ -10,7 +10,7 @@ Include the affected version or commit, a description of the impact, and the ste
 
 - You get an acknowledgement in the advisory thread within 5 working days.
 - The report is assessed and you hear whether it is accepted, with a severity, as soon as it is reproduced.
-- The fix is coordinated in the advisory thread, released as a new version with a CHANGELOG entry in its Security section, and the advisory is published after the release. You are credited unless you ask not to be.
+- The fix is coordinated in the advisory thread, released as a new version with a CHANGELOG entry in its Security section, and the advisory is published after the release in the [security advisories](https://github.com/GenAIFigure/agent-reliability-runner/security/advisories). The advisory offers you credit, which you can accept or decline.
 
 ## Supported versions
 
