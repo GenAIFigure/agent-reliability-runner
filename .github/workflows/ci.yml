@@ -78,8 +78,8 @@ jobs:
 
       - name: Start the agent
         # From the synced environment, not through `uv run`: a uv process left
-        # running holds the uv cache lock, and setup-uv's cache prune at the end
-        # of the job then waits for it until it times out. Stopped below.
+        # running holds the uv cache lock, and a later uv command that needs the
+        # lock, such as a cache prune, waits for it until it times out. Stopped below.
         run: |
           nohup .venv/bin/reliability-runner stub-agent --port 8081 > stub.log 2>&1 &
           echo "STUB_PID=$!" >> "$GITHUB_ENV"
