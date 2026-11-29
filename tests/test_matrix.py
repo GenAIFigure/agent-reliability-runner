@@ -142,7 +142,7 @@ def test_parse_matrix_names_the_bad_case() -> None:
         parse_matrix(req)
 
 
-# Review finding 13: a JSON number in a list row must not become a boolean.
+# A JSON number in a list row must not become a boolean.
 NUMERIC_ROW_REQUEST = {
     "matrix": {"a": [1]},
     "k": [1],

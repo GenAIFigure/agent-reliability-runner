@@ -31,10 +31,22 @@ runs longer than ``settings.max_run_seconds`` (RUN_TIME_ERROR; the trials in
 flight are cancelled). At most ``settings.max_queued_runs`` runs wait in the
 queue; reserve() and submit raise QueueFullError beyond that. A submission
 reserves its slot before it is validated (reserve), so a full queue refuses
-it before any pattern or schema is compiled.
+it before any pattern or schema is compiled. A reservation backs one run
+only: submit consumes it before its first await (ReservationError on reuse).
+The manager keeps the reservations it issued by identity, so a copy of one,
+or an object it did not issue, can neither use nor give back a slot.
+
+submit applies the admission rule (models.check_admission) to every spec;
+a stored spec is read back without it (models.read_stored_spec), so runs
+stored by an earlier release stay readable.
 
 Every trial detail is redacted (settings.redact) and cut to
-MAX_DETAIL_CHARS in one place, ``RunManager._record``, before it is stored.
+MAX_DETAIL_CHARS in one place, ``RunManager._store_trial``, in a worker
+thread, before it is stored. Details and the run error are redacted again
+with the current settings when they leave the manager (view, trials,
+JUnit), so rows an earlier release masked by an older rule are covered too.
+In a JUnit report a text is masked as stored and as XML cleaning writes it
+(written_detail), so a value cleaning changes or completes leaves no part.
 """
 
 from __future__ import annotations
@@ -45,7 +57,7 @@ import logging
 import secrets
 import time
 from collections import Counter, deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -54,7 +66,7 @@ from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError
 
 from reliability_runner.checkers import CheckerError, check, validate_checker_for_submit
-from reliability_runner.config import Settings
+from reliability_runner.config import REDACTED, Settings
 from reliability_runner.evalpool import EvalPool
 from reliability_runner.junit import to_junit_xml
 from reliability_runner.metrics import score_outcomes
@@ -70,6 +82,8 @@ from reliability_runner.models import (
     RunView,
     ScoreResult,
     TrialView,
+    check_admission,
+    read_stored_spec,
 )
 from reliability_runner.store import GateValue, RunRow, Store, utc_now
 from reliability_runner.targets import TrialFailure, call_target, validate_target_for_submit
@@ -81,7 +95,9 @@ __all__ = [
     "NotTerminalError",
     "QueueFullError",
     "Reservation",
+    "ReservationError",
     "RunManager",
+    "SpecRejectedError",
     "SpecStorageError",
     "TerminalError",
     "build_junit",
@@ -90,6 +106,7 @@ __all__ = [
     "spec_json_for_storage",
     "stored_detail",
     "validate_for_submit",
+    "written_detail",
 ]
 
 log = logging.getLogger("reliability_runner.runner")
@@ -116,25 +133,53 @@ class SpecStorageError(ValueError):
     """The spec cannot be stored as JSON and read back unchanged."""
 
 
+class SpecRejectedError(ValueError):
+    """The spec fails the admission rule (models.check_admission); the message says why."""
+
+
+class ReservationError(RuntimeError):
+    """A reservation was used twice, used after release(), not issued, or from another manager."""
+
+
 class Reservation:
     """A queue slot held by one submission from before its validation until it is queued.
 
-    Taken with RunManager.reserve(); release() gives the slot back and does
-    nothing once the run was queued or the slot was already released, so it
-    can sit in a ``finally`` of every submit path (rejection, cancellation).
+    Taken with RunManager.reserve() and bound to that manager, which keeps
+    the reservations it issued by identity: the slot belongs to this object
+    only. submit() consumes it before its first await, so it backs exactly
+    one run: a second submit with it, a submit after release() and a submit
+    on another manager raise ReservationError and leave it as it was. Once
+    consumed, the slot belongs to that submit call, which turns it into the
+    queue entry or gives it back when the spec is refused, storing fails or
+    the call is cancelled.
+
+    release() gives a held slot back. On a consumed or released reservation
+    it does nothing, so a slot is never given back twice and release() can
+    sit in a ``finally`` of every submit path (rejection, cancellation).
+
+    A copy (copy.copy, copy.deepcopy) and a Reservation built by hand are
+    not issued: they hold nothing, ``held`` is False, release() does nothing
+    and submit refuses them.
     """
 
     def __init__(self, manager: RunManager) -> None:
-        self._manager: RunManager | None = manager
+        self._manager = manager
 
     @property
     def held(self) -> bool:
-        return self._manager is not None
+        """True from reserve() until the reservation is consumed by submit() or released."""
+        return self._manager._holds(self)
 
     def release(self) -> None:
-        manager, self._manager = self._manager, None
-        if manager is not None:
-            manager._reserved -= 1
+        self._manager._release(self)
+
+    def __copy__(self) -> Reservation:
+        # A new, unissued handle on the same manager: a copy holds no slot.
+        return Reservation(self._manager)
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Reservation:
+        # The manager is a live service and is not copied; nor is the slot.
+        return Reservation(self._manager)
 
 
 # --- submit-time checks ------------------------------------------------------------
@@ -173,7 +218,8 @@ def spec_json_for_storage(spec: RunSpec) -> str:
     """
     try:
         text = spec.model_dump_json()
-        same = RunSpec.model_validate_json(text) == spec
+        # Read back the way a stored spec is read (read_stored_spec).
+        same = read_stored_spec(text) == spec
     except (PydanticSerializationError, ValidationError, ValueError, RecursionError):
         same = False
         text = ""
@@ -242,10 +288,85 @@ async def run_trial(
 
 
 def stored_detail(settings: Settings, detail: str | None) -> str | None:
-    """A trial detail as stored: secrets redacted first, then cut to MAX_DETAIL_CHARS."""
+    """A trial detail as stored: secrets redacted first, then cut to MAX_DETAIL_CHARS.
+
+    Details reach this point uncut, so a secret that would straddle the cut
+    is masked whole. The redaction scans only what can reach the stored text.
+    Applied again, with the same settings, to a detail it produced, it
+    returns that detail unchanged, so it also serves details on their way out.
+    """
     if detail is None:
         return None
-    return settings.redact(detail)[:MAX_DETAIL_CHARS]
+    return settings.redact(detail, limit=MAX_DETAIL_CHARS)
+
+
+def written_detail(settings: Settings, given: str, written: str) -> str:
+    """``written`` masked for an XML report, then cut to MAX_DETAIL_CHARS.
+
+    ``written`` is ``given`` with each character XML does not allow replaced
+    by one other character, so both have the same length and the same text
+    at every other position. A configured value can occur in either: in
+    ``given`` when it holds such a character, in ``written`` when the
+    replacement completes it. Every position covered by a value in either
+    text is masked in ``written``, each run of covered positions becoming
+    one ``[redacted]``, so two values that overlap across the cleaning leave
+    no part of either. settings.redact then masks what the markers and the
+    text next to them form, cuts the result (masked before the cut) and
+    withholds it should it still hold a value.
+
+    The scan is bounded as in settings.redact: only the first
+    ``MAX_DETAIL_CHARS + L - 1`` positions (L: the longest value) can reach
+    the result, and ``L - 1`` more are read to find values that start
+    before that point.
+    """
+    values = settings.secret_values()
+    if not values or given == written:
+        return settings.redact(written, limit=MAX_DETAIL_CHARS)
+    if len(given) != len(written):
+        raise ValueError("the written text must have the length of the given text")
+    longest = len(values[0])
+    visible = min(len(written), MAX_DETAIL_CHARS + longest - 1)
+    covered = bytearray(visible)
+    for text in (given, written):
+        window = text[: visible + longest - 1]
+        for value in values:
+            size = len(value)
+            # As in settings.redact: each position is written at most once
+            # per value, however many matches overlap.
+            reach = 0
+            start = window.find(value)
+            while 0 <= start < visible:
+                begin = max(start, reach)
+                end = min(start + size, visible)
+                if begin < end:
+                    covered[begin:end] = b"\x01" * (end - begin)
+                reach = start + size
+                start = window.find(value, start + 1)
+    parts: list[str] = []
+    index = 0
+    while index < visible:
+        if covered[index]:
+            end = covered.find(b"\x00", index)
+            parts.append(REDACTED)
+        else:
+            end = covered.find(b"\x01", index)
+            parts.append(written[index : visible if end < 0 else end])
+        index = visible if end < 0 else end
+    return settings.redact("".join(parts), limit=MAX_DETAIL_CHARS)
+
+
+def _shown_trials(settings: Settings, trials: Sequence[TrialView]) -> list[TrialView]:
+    """``trials`` with each detail redacted by the current settings, as they leave the service.
+
+    Covers rows an earlier release stored with an older masking rule, and
+    values configured after a row was stored.
+    """
+    return [
+        row
+        if row.detail is None
+        else row.model_copy(update={"detail": stored_detail(settings, row.detail)})
+        for row in trials
+    ]
 
 
 def _by_case(spec: RunSpec, trials: Sequence[TrialView]) -> dict[str, list[TrialView]]:
@@ -274,19 +395,27 @@ def _gate_of(spec: RunSpec, trials: Sequence[TrialView]) -> GateValue | None:
     return None if gate is None else gate.result
 
 
-def build_view(row: RunRow, trials: Sequence[TrialView]) -> RunView:
-    spec = RunSpec.model_validate_json(row.spec_json)
+def build_view(
+    row: RunRow, trials: Sequence[TrialView], *, redact: Callable[[str], str] | None = None
+) -> RunView:
+    """The view of a stored run; ``redact`` masks the run error on its way out.
+
+    The spec is read with read_stored_spec, so a run stored by an earlier
+    release is shown even when admission would refuse its spec now.
+    """
+    spec = read_stored_spec(row.spec_json)
     score = _score(row.status, spec, trials) if trials else None
     gate = None
     if row.status is RunStatus.COMPLETED and score is not None and score.gate is not None:
         gate = score.gate.result
+    error = row.error if row.error is None or redact is None else redact(row.error)
     return RunView(
         id=row.id,
         name=row.name,
         status=row.status,
         created_at=row.created_at,
         updated_at=row.updated_at,
-        error=row.error,
+        error=error,
         trials_total=row.trials_total,
         trials_done=len(trials),
         score=score,
@@ -294,8 +423,21 @@ def build_view(row: RunRow, trials: Sequence[TrialView]) -> RunView:
     )
 
 
-def build_junit(row: RunRow, trials: Sequence[TrialView], layout: JunitLayout = "cases") -> bytes:
-    spec = RunSpec.model_validate_json(row.spec_json)
+def build_junit(
+    row: RunRow,
+    trials: Sequence[TrialView],
+    layout: JunitLayout = "cases",
+    *,
+    redact: Callable[[str, str], str] | None = None,
+) -> bytes:
+    """JUnit XML of a stored run; ``redact`` masks trial details and the run error in it.
+
+    ``redact`` gets each text as stored and as XML cleaning writes it (see
+    junit.Redact); RunManager passes written_detail with its settings.
+
+    The spec is read with read_stored_spec, as in build_view.
+    """
+    spec = read_stored_spec(row.spec_json)
     # A run without recorded trials still gets a report, with empty suites.
     score = _score(row.status, spec, trials)
     # The run status and error go in as well: a failed or cancelled run must
@@ -307,6 +449,7 @@ def build_junit(row: RunRow, trials: Sequence[TrialView], layout: JunitLayout = 
         layout=layout,
         run_status=row.status,
         run_error=row.error,
+        redact=redact,
     )
 
 
@@ -328,8 +471,13 @@ class RunManager:
         self._states: dict[str, _RunState] = {}
         self._active: set[str] = set()
         # Queue slots held by submissions that are not queued yet (validation,
-        # storage); they count as waiting runs.
+        # storage); they count as waiting runs: held reservations plus submit
+        # calls that consumed one and have not queued their run yet.
         self._reserved = 0
+        # The reservations reserve() issued that nobody consumed or released
+        # yet, keyed by id() and compared by identity: only these objects
+        # hold a slot. The strong reference keeps each id() unique meanwhile.
+        self._issued: dict[int, Reservation] = {}
         self._closing = False
 
     # --- public API ----------------------------------------------------------------
@@ -346,44 +494,100 @@ class RunManager:
         waiting = len(self._queue) + self._reserved
         if self._closing or waiting >= max(free, 0) + self._settings.max_queued_runs:
             raise QueueFullError
+        reservation = Reservation(self)
+        self._issued[id(reservation)] = reservation
         self._reserved += 1
-        return Reservation(self)
+        return reservation
+
+    def _holds(self, reservation: object) -> bool:
+        """Whether ``reservation`` is an object this manager issued and is still held."""
+        return self._issued.get(id(reservation)) is reservation
+
+    def _withdraw(self, reservation: object) -> bool:
+        """Take an issued, held reservation out of the issued set; False for any other object."""
+        if not self._holds(reservation):
+            return False
+        del self._issued[id(reservation)]
+        return True
+
+    def _release(self, reservation: Reservation) -> None:
+        if self._withdraw(reservation):
+            self._reserved -= 1
+
+    def _consume(self, reservation: object) -> None:
+        """Hand an issued reservation's slot to one submit call. Raises ReservationError.
+
+        Synchronous: the check and the hand-over cannot interleave with
+        another submit on the event loop. The slot stays counted in
+        _reserved; submit turns it into the queue entry or gives it back.
+        """
+        if self._withdraw(reservation):
+            return
+        if isinstance(reservation, Reservation) and reservation._manager is not self:
+            raise ReservationError("the reservation belongs to another RunManager")
+        raise ReservationError(
+            "the reservation was not issued by this RunManager, or was already used or released"
+        )
 
     async def submit(self, spec: RunSpec, reservation: Reservation | None = None) -> RunCreated:
-        """Store and queue a run. Raises SpecStorageError and QueueFullError.
+        """Store and queue a run.
+
+        Raises SpecRejectedError, SpecStorageError, QueueFullError and ReservationError.
 
         ``reservation`` is the slot taken with reserve() before validation;
-        without one a slot is reserved here. The slot is turned into the
-        queue entry, or released when storing fails.
+        without one a slot is reserved here. It is consumed before the first
+        await, so two concurrent calls cannot share it: ReservationError when
+        it was already used or released, was not issued by this manager (a
+        copy, or one built by hand) or belongs to another manager. The spec
+        must meet the admission rule (SpecRejectedError), also when it was
+        built without validation. The slot is turned into the queue entry, or
+        given back when the spec is refused, storing fails or this call is
+        cancelled.
         """
-        if reservation is None or not reservation.held:
+        if reservation is None:
             reservation = self.reserve()
+        self._consume(reservation)
         try:
+            try:
+                check_admission(spec)
+            except ValueError as exc:
+                raise SpecRejectedError(str(exc)) from None
             spec_json = spec_json_for_storage(spec)
             run_id = secrets.token_hex(16)
             total = len(spec.cases) * spec.n
             await self._store.create_run(run_id, spec.name, spec_json, total, utc_now())
         except BaseException:
-            reservation.release()
+            self._reserved -= 1
             raise
-        # From reservation to queue entry without an await in between.
-        reservation.release()
+        # From reserved slot to queue entry without an await in between.
+        self._reserved -= 1
         self._states[run_id] = _RunState(id=run_id, spec=spec)
         self._queue.append(run_id)
         log.info("run %s queued: %d cases, n=%d, %d trials", run_id, len(spec.cases), spec.n, total)
         self._dispatch()
         return RunCreated(id=run_id, status=RunStatus.QUEUED)
 
+    def _shown(self, text: str) -> str:
+        """A stored text (detail, run error) as it leaves the manager: redacted and cut."""
+        return self._settings.redact(text, limit=MAX_DETAIL_CHARS)
+
+    def _written(self, given: str, written: str) -> str:
+        """A stored text as a JUnit report writes it: masked on both sides of XML cleaning."""
+        return written_detail(self._settings, given, written)
+
     async def view(self, run_id: str) -> RunView | None:
         loaded = await self._store.load(run_id)
         if loaded is None:
             return None
         row, trials = loaded
-        return await asyncio.to_thread(build_view, row, trials)
+        return await asyncio.to_thread(build_view, row, trials, redact=self._shown)
 
     async def trials(self, run_id: str) -> list[TrialView] | None:
-        """Recorded trials in case order, then trial order. None when unknown."""
-        return await self._store.trials(run_id)
+        """Recorded trials in case order, then trial order, details redacted. None when unknown."""
+        rows = await self._store.trials(run_id)
+        if rows is None:
+            return None
+        return await asyncio.to_thread(_shown_trials, self._settings, rows)
 
     async def list_runs(self, limit: int) -> list[RunSummary]:
         return await self._store.list_runs(limit)
@@ -396,7 +600,7 @@ class RunManager:
         row, trials = loaded
         if row.status not in TERMINAL_STATUSES:
             raise NotTerminalError
-        return await asyncio.to_thread(build_junit, row, trials, layout)
+        return await asyncio.to_thread(build_junit, row, trials, layout, redact=self._written)
 
     async def cancel(self, run_id: str) -> RunView | None:
         """Cancel a queued or running run. None when unknown; TerminalError when finished."""
@@ -574,13 +778,11 @@ class RunManager:
         detail: str | None,
         duration_ms: int,
     ) -> None:
-        # The one place where details are made safe to store.
-        detail = stored_detail(self._settings, detail)
         # A finished trial is written even when the run is cancelled meanwhile:
-        # the write is shielded and awaited, so no row lands after the run
-        # reached its final status.
+        # the redaction and the write are shielded and awaited, so no row lands
+        # after the run reached its final status.
         write = asyncio.ensure_future(
-            self._store.add_trial(state.id, case_id, trial, outcome, detail, duration_ms)
+            self._store_trial(state.id, case_id, trial, outcome, detail, duration_ms)
         )
         try:
             await asyncio.shield(write)
@@ -591,3 +793,18 @@ class RunManager:
                 state.counts[outcome] += 1
             raise
         state.counts[outcome] += 1
+
+    async def _store_trial(
+        self,
+        run_id: str,
+        case_id: str,
+        trial: int,
+        outcome: Outcome,
+        detail: str | None,
+        duration_ms: int,
+    ) -> None:
+        # The one place where details are made safe to store. The redaction
+        # runs in a worker thread, so the event loop never scans a detail.
+        if detail is not None:
+            detail = await asyncio.to_thread(stored_detail, self._settings, detail)
+        await self._store.add_trial(run_id, case_id, trial, outcome, detail, duration_ms)

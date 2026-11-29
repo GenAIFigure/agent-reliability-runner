@@ -293,7 +293,7 @@ def test_format_gate_prints_reasons(tmp_path: Path, capsys: pytest.CaptureFixtur
 
 
 def test_numeric_outcomes_are_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    # Review finding 13: exit code 1 from an importer must not become a passed trial.
+    # Exit code 1 from an importer must not become a passed trial.
     request = {
         "matrix": {"a": [1]},
         "k": [1],
@@ -303,3 +303,30 @@ def test_numeric_outcomes_are_refused(tmp_path: Path, capsys: pytest.CaptureFixt
     captured = capsys.readouterr()
     assert "invalid" in captured.err
     assert "gate" not in captured.out
+
+
+# --- JSON the parser cannot take exits 2, never 1 ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["[" * 100_000, '{"matrix": {"a": "P"}, "k": [' + "1" * 5000 + "]}"],
+    ids=["deep", "long-number"],
+)
+@pytest.mark.parametrize("which", ["matrix", "gate"])
+def test_unreadable_json_file_exits_2_on_score(
+    content: str, which: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad = tmp_path / "bad.json"
+    bad.write_text(content)
+    if which == "matrix":
+        argv = ["score", str(bad), "--k", "1"]
+    else:
+        matrix = _write(tmp_path, "m.json", {"matrix": V1})
+        argv = ["score", matrix, "--k", "1", "--gate", str(bad)]
+    code = main(argv)
+    err = capsys.readouterr().err
+    assert code == 2, err
+    assert str(bad) in err
+    assert "Traceback" not in err
+    assert len(err) < 400, err

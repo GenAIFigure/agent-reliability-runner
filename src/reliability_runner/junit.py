@@ -27,13 +27,20 @@ A run that did not complete (``run_status`` failed or cancelled) gets a
 status and, when there is one, the run error. The report therefore never
 reads as green for such a run, in either layout, even when every recorded
 trial passed. Its gate is not evaluated, so it has no gate suite.
+
+Trial details and the run error are cut to MAX_DETAIL_CHARS. With
+``redact`` it receives each of them twice, as given and with the characters
+XML does not allow replaced, and returns the text to write: the replaced
+text with every span masked that holds a configured value in either, then
+cut. So neither a value that holds such a character nor one that the
+replacement completes leaves a part of itself in the report.
 """
 
 from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Literal
 
 from reliability_runner.gate import EXCLUDED_METRIC
@@ -94,9 +101,20 @@ def _add_properties(parent: ET.Element, props: list[tuple[str, str]]) -> None:
         ET.SubElement(element, "property", name=name, value=value)
 
 
-def _detail(detail: str | None, fallback: str) -> str:
+# Called with a text as given and as cleaned (the same length, position by
+# position); returns the cleaned text with every span masked that holds a
+# configured value in either of them, then cut to MAX_DETAIL_CHARS
+# (runner.written_detail).
+Redact = Callable[[str, str], str]
+
+
+def _detail(detail: str | None, fallback: str, redact: Redact | None) -> str:
     text = detail if detail else fallback
-    return _clean(text[:MAX_DETAIL_CHARS])
+    if redact is None:
+        return _clean(text[:MAX_DETAIL_CHARS])
+    # Both texts: cleaning can break a value (masked in the text as given)
+    # or complete one (masked in the cleaned text). Masked before the cut.
+    return redact(text, _clean(text))[:MAX_DETAIL_CHARS]
 
 
 def _set_totals(element: ET.Element, tests: int, failures: int, errors: int) -> None:
@@ -152,7 +170,10 @@ def _cases_suite(
 
 
 def _trials_suite(
-    suite: ET.Element, case: CaseMetrics, trials: Mapping[str, Sequence[TrialView]]
+    suite: ET.Element,
+    case: CaseMetrics,
+    trials: Mapping[str, Sequence[TrialView]],
+    redact: Redact | None,
 ) -> tuple[int, int, int]:
     tests = failures = errors = 0
     for view in _trials_of(trials, case.case_id):
@@ -163,25 +184,27 @@ def _trials_suite(
             testcase.set("time", f"{view.duration_ms / 1000:.3f}")
         tests += 1
         if view.outcome is Outcome.FAILED:
-            ET.SubElement(testcase, "failure", message=_detail(view.detail, "failed"))
+            ET.SubElement(testcase, "failure", message=_detail(view.detail, "failed", redact))
             failures += 1
         elif view.outcome in (Outcome.ERRORED, Outcome.TIMED_OUT):
             ET.SubElement(
                 testcase,
                 "error",
                 type=view.outcome.value,
-                message=_detail(view.detail, view.outcome.value),
+                message=_detail(view.detail, view.outcome.value, redact),
             )
             errors += 1
     return tests, failures, errors
 
 
-def _run_suite(root: ET.Element, run_status: RunStatus, run_error: str | None) -> None:
+def _run_suite(
+    root: ET.Element, run_status: RunStatus, run_error: str | None, redact: Redact | None
+) -> None:
     suite = ET.SubElement(root, "testsuite", name=RUN_SUITE)
     _add_properties(suite, [("status", run_status.value)])
     testcase = ET.SubElement(suite, "testcase", name="status", classname=RUN_SUITE)
     message = f"run {run_status.value}" + (f": {run_error}" if run_error else "")
-    ET.SubElement(testcase, "error", type=run_status.value, message=_detail(message, ""))
+    ET.SubElement(testcase, "error", type=run_status.value, message=_detail(message, "", redact))
     _set_totals(suite, 1, 0, 1)
 
 
@@ -193,6 +216,7 @@ def to_junit_xml(
     *,
     run_status: RunStatus | None = None,
     run_error: str | None = None,
+    redact: Redact | None = None,
 ) -> bytes:
     """Render the score as JUnit XML (UTF-8, with an XML declaration).
 
@@ -204,6 +228,10 @@ def to_junit_xml(
     ``run_status`` is the status of the run the score belongs to; None (an
     imported matrix) and completed add nothing. Any other status adds the
     run suite with an error naming the status and ``run_error``.
+
+    ``redact`` masks each trial detail and the run error message before it
+    is written (the runner passes written_detail with the current settings);
+    see Redact for what it receives and returns.
     """
     if layout not in ("cases", "trials"):
         raise ValueError(f"unknown layout {layout!r}: use cases or trials")
@@ -222,7 +250,7 @@ def to_junit_xml(
         props = _case_properties(case)
         _add_properties(suite, props)
         if layout == "trials" and trials is not None:
-            tests, failures, errors = _trials_suite(suite, case, trials)
+            tests, failures, errors = _trials_suite(suite, case, trials, redact)
         else:
             failed = failed_by_case.get(case.case_id, [])
             tests, failures, errors = _cases_suite(suite, case, props, trials, failed)
@@ -247,7 +275,7 @@ def to_junit_xml(
         total_failures += failures
 
     if run_status is not None and run_status is not RunStatus.COMPLETED:
-        _run_suite(root, run_status, run_error)
+        _run_suite(root, run_status, run_error, redact)
         total_tests += 1
         total_errors += 1
 

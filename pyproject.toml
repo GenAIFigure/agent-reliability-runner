@@ -6,15 +6,48 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Sritharan K" }]
+keywords = [
+    "agents",
+    "llm",
+    "evaluation",
+    "reliability",
+    "pass-at-k",
+    "pass-hat-k",
+    "wilson-interval",
+    "junit",
+    "ci-gate",
+    "testing",
+]
+# No license classifier: the license is given as the SPDX expression above.
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.32",
     "httpx>=0.28,<0.30",
     "httpcore>=1.0.7,<2",
+    "idna>=3.20",
     "pydantic>=2.9",
     "jsonpath-ng>=1.7",
-    "jsonschema>=4.23",
+    # The schema check follows jsonschema's and referencing's resolution rules
+    # exactly and its tests assert them; widen these only with those tests passing.
+    "jsonschema>=4.26.0,<4.27",
+    "jsonschema-specifications>=2025.9.1",
+    "referencing>=0.37.0,<0.38",
     "regex>=2024.11.6",
 ]
 
@@ -24,7 +57,7 @@ Source = "https://github.com/GenAIFigure/agent-reliability-runner"
 Issues = "https://github.com/GenAIFigure/agent-reliability-runner/issues"
 
 [project.scripts]
-reliability-runner = "reliability_runner.cli:main"
+reliability-runner = "reliability_runner.cli:run_and_exit"
 
 [dependency-groups]
 dev = [

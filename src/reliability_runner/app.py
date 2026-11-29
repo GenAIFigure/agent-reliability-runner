@@ -4,7 +4,8 @@ Endpoints:
 
 - POST /runs: submit a run spec (202 RunCreated; 422 when invalid; 429 when
   RUNNER_MAX_QUEUED_RUNS runs already wait, checked before the spec's
-  patterns and schemas are compiled).
+  patterns and schemas are compiled). A client that disconnects before the
+  run is stored gets no run, and its queue slot is free again at once.
 - GET /runs?limit=50: the newest runs, newest first (RunSummary list).
 - GET /runs/{id}: status and live score (RunView).
 - GET /runs/{id}/trials: the recorded trials in case order, then trial order.
@@ -13,6 +14,10 @@ Endpoints:
 - POST /runs/{id}/cancel: cancel a queued or running run (202 RunView; 409 when finished).
 - POST /score: score an imported success matrix (ScoreResult; 422 on a bad matrix).
 - GET /health: liveness, never needs a token.
+
+Trial details and the run error are redacted again with the current
+RUNNER_SECRET_* values each time they are returned (trials, run view,
+JUnit), so rows stored by an earlier release are covered too.
 
 Requests pass three checks before any body is read, in this order:
 
@@ -35,7 +40,14 @@ import asyncio
 import hmac
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    MutableMapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
@@ -63,6 +75,7 @@ from reliability_runner.runner import (
     NotTerminalError,
     QueueFullError,
     RunManager,
+    SpecRejectedError,
     SpecStorageError,
     TerminalError,
     validate_for_submit,
@@ -264,6 +277,53 @@ class AuthMiddleware:
         await self.app(scope, receive, send)
 
 
+# --- client disconnect ------------------------------------------------------------------
+
+
+class _ClientGone(Exception):
+    """The client closed its connection before the run was created."""
+
+
+async def _until_disconnect(receive: Receive) -> bool:
+    """True once the client has closed its connection; False when receive() fails.
+
+    Only for a request whose body has been read: from then on an ASGI server
+    answers receive() with "http.disconnect" alone, when the client goes or
+    the response is complete. Under Uvicorn the waiting receive() is also
+    what makes the server read the socket again and notice the close.
+    """
+    try:
+        while (await receive())["type"] != "http.disconnect":
+            pass
+    except Exception:
+        return False
+    return True
+
+
+async def _unless_disconnected[T](receive: Receive, work: Coroutine[Any, Any, T]) -> T:
+    """Await ``work``; cancel it and raise _ClientGone when the client goes first.
+
+    Starlette does not cancel a handler whose client disconnects, so the
+    receive channel is watched in a second task while ``work`` runs in its
+    own. Neither task outlives this call, also when the request is cancelled.
+    """
+    job = asyncio.create_task(work)
+    watch = asyncio.create_task(_until_disconnect(receive))
+    try:
+        await asyncio.wait({job, watch}, return_when=asyncio.FIRST_COMPLETED)
+        if watch.done() and not watch.result():
+            await asyncio.wait({job})  # receive() failed: nothing left to watch
+    finally:
+        job.cancel()
+        watch.cancel()
+        await asyncio.wait({job, watch})
+    if not watch.cancelled() and watch.result():
+        if not job.cancelled():
+            job.exception()  # retrieved: the outcome of the work no longer matters
+        raise _ClientGone
+    return job.result()
+
+
 # --- helpers ---------------------------------------------------------------------------
 
 
@@ -409,15 +469,30 @@ def create_app(
             raise HTTPException(429, queue_full) from None
         try:
             try:
-                await validate_for_submit(spec, settings, request.app.state.pool)
+                # A client that disconnects during validation ends it there.
+                await _unless_disconnected(
+                    request.receive,
+                    validate_for_submit(spec, settings, request.app.state.pool),
+                )
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
+            # Checked once more with no await between this check and the start
+            # of the store write in submit: a client the server already saw go
+            # gets no run. One that goes later has its run created and queued.
+            if await request.is_disconnected():
+                raise _ClientGone
             try:
                 return await manager.submit(spec, reservation)
-            except SpecStorageError as exc:
+            except (SpecRejectedError, SpecStorageError) as exc:
+                # The body was validated with the admission rule already, so
+                # SpecRejectedError is not expected here; it answers 422 anyway.
                 raise HTTPException(422, str(exc)) from None
             except QueueFullError:
                 raise HTTPException(429, queue_full) from None
+        except _ClientGone:
+            log.info("run submission dropped: the client disconnected before the run was created")
+            # Nobody reads this answer; 499 is the usual "client closed request" code.
+            raise HTTPException(499, "client closed the request") from None
         finally:
             # Gives the slot back on a rejection or a cancelled request; does
             # nothing once the run is queued.

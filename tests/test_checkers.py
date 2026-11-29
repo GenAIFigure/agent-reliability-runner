@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import threading
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -20,6 +22,7 @@ from reliability_runner.checkers import (
 from reliability_runner.config import Settings
 from reliability_runner.evalpool import EvalPool
 from reliability_runner.models import (
+    MAX_DETAIL_CHARS,
     Case,
     Checker,
     CommandTarget,
@@ -30,6 +33,7 @@ from reliability_runner.models import (
     RegexChecker,
 )
 from reliability_runner.netguard import make_client
+from reliability_runner.runner import stored_detail
 
 # The shared evaluation pool (conftest.eval_pool) lives in the session loop.
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -396,7 +400,7 @@ async def test_validate_checker_for_submit() -> None:
     )
 
 
-# --- bounded evaluation: the reviewer's reproductions -----------------------------------------
+# --- bounded evaluation: hostile patterns and schemas -----------------------------------------
 
 
 class Ticker:
@@ -593,7 +597,7 @@ async def test_http_checker_reason_masks_secrets(
     assert detail.startswith("[redacted]")
 
 
-# --- review round 2: credential forwarding, payload budget, redaction, schema data ----------
+# --- credential forwarding, payload budget, redaction, schema data --------------------------
 
 
 async def test_output_holding_a_secret_is_never_forwarded(
@@ -820,7 +824,7 @@ async def test_patterns_in_schema_positions_are_still_checked(schema: dict[str, 
         await validate(JsonSchemaChecker(json_schema=schema), Settings(environ={}))
 
 
-# --- review finding N2: the wait for a free worker is bounded only at submit time ----------
+# --- the wait for a free worker is bounded only at submit time -----------------------------
 
 BURN = {"pattern": r"^(a|aa)+$", "text": "a" * 60 + "b"}
 
@@ -855,7 +859,7 @@ async def test_trials_wait_for_a_worker_under_heavy_load(client: httpx.AsyncClie
     assert kinds == {"passed": 32}, [str(r) for r in results if isinstance(r, BaseException)][:2]
 
 
-# --- review finding N1: a local $ref into a non-schema location is still checked ----------
+# --- a local $ref into a non-schema location is still checked -----------------------------
 
 
 @pytest.mark.parametrize(
@@ -914,3 +918,128 @@ async def test_data_value_without_a_ref_to_it_is_still_accepted(client: httpx.As
     )
     await validate(ref_to_schema, Settings(environ={}))
     assert (await run(ref_to_schema, "text", client))[0] is True
+
+
+# --- checker details: redacted once, then cut ---------------------------------------------------
+
+STRADDLING = "QZQZ-7777-QZQZ-7777"
+
+
+def judge_client(reason: str) -> httpx.AsyncClient:
+    """A client whose every request is answered by a judge giving ``reason``."""
+    body = json.dumps({"pass": False, "reason": reason}).encode()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, stream=httpx.ByteStream(body), headers={"Content-Type": "application/json"}
+        )
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(answer))
+
+
+async def test_checker_error_details_keep_a_straddling_secret_redactable() -> None:
+    s = settings(environ={"RUNNER_SECRET_S": STRADDLING})
+    for filler in range(MAX_DETAIL_CHARS - 30, MAX_DETAIL_CHARS + 2):
+        error = CheckerError("y" * filler + STRADDLING)
+        stored = stored_detail(s, error.detail)
+        assert stored is not None
+        assert "Q" not in stored
+        assert "7" not in stored
+
+
+async def test_checker_reason_never_shows_a_secret_equal_to_the_marker_word() -> None:
+    s = settings(environ={"RUNNER_SECRET_WORD": "redacted"})
+    async with judge_client("the answer was redacted by the agent") as mock:
+        passed, detail = await run(http_checker("http://127.0.0.1:9"), "x", mock, s=s)
+    assert passed is False
+    assert detail is not None
+    assert "redacted" not in detail
+    stored = stored_detail(s, detail)
+    assert stored is not None
+    assert "redacted" not in stored
+
+
+async def test_a_large_checker_reason_is_redacted_within_a_bound() -> None:
+    # Five million overlapping matches of three secrets in one reason.
+    s = settings(
+        max_response_bytes=8 * 1_048_576,
+        environ={
+            "RUNNER_SECRET_A": "aaaaaaaa",
+            "RUNNER_SECRET_B": "aaaabbbb",
+            "RUNNER_SECRET_C": "abababab",
+        },
+    )
+    async with judge_client("a" * 5_000_000) as mock:
+        started = time.perf_counter()
+        passed, detail = await run(http_checker("http://127.0.0.1:9"), "x", mock, s=s)
+        elapsed = time.perf_counter() - started
+    assert passed is False
+    assert detail == "[redacted]"
+    # Parsing the answer is part of this; the redaction itself scans a few
+    # hundred characters, not five million.
+    assert elapsed < 0.5
+
+
+def record_redaction_threads(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Make Settings.redact record the thread of every call; returns that list."""
+    threads: list[int] = []
+    original = Settings.redact
+
+    def recording(self: Settings, *args: Any, **kwargs: Any) -> str:
+        threads.append(threading.get_ident())
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Settings, "redact", recording)
+    return threads
+
+
+async def test_checker_reason_is_redacted_once_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    s = settings(environ={"RUNNER_SECRET_S": STRADDLING})
+    threads = record_redaction_threads(monkeypatch)
+    async with judge_client("the judge quoted " + STRADDLING) as mock:
+        passed, detail = await run(http_checker("http://127.0.0.1:9"), "x", mock, s=s)
+    assert len(threads) == 1
+    assert threads[0] != threading.get_ident()
+    assert passed is False
+    assert detail == "the judge quoted [redacted]"
+
+
+async def test_json_schema_reason_is_redacted_once_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch, client: httpx.AsyncClient
+) -> None:
+    s = settings(environ={"RUNNER_SECRET_S": STRADDLING})
+    threads = record_redaction_threads(monkeypatch)
+    schema = {"properties": {STRADDLING: {"type": "integer"}}}
+    passed, detail = await run(
+        JsonSchemaChecker(json_schema=schema), {STRADDLING: "x"}, client, s=s
+    )
+    assert len(threads) == 1
+    assert threads[0] != threading.get_ident()
+    assert passed is False
+    assert detail == "schema validation failed: /properties/[redacted]/type"
+
+
+# --- forwarding over cleartext needs an origin with an explicit port ----------------------------
+
+
+async def test_forwarding_over_http_to_a_bare_host_entry_is_refused() -> None:
+    target = HttpTarget(url=AGENT_URL, bearer_token_env="RUNNER_SECRET_SHARED")
+    bare = forwarding_settings(allow_http_secrets=True)
+    # "judge.example.com" means https on 443: cleartext on 443 is not allowed by it.
+    with pytest.raises(ValueError, match="RUNNER_SECRET_SHARED") as info:
+        await validate_checker_for_submit(
+            HttpChecker(url="http://judge.example.com:443/check"), bare, pool=POOL, target=target
+        )
+    assert "shared-key-456" not in str(info.value)
+    await validate_checker_for_submit(
+        HttpChecker(url="https://judge.example.com/check"), bare, pool=POOL, target=target
+    )
+    explicit = forwarding_settings(
+        allow_http_secrets=True,
+        environ={"RUNNER_SECRET_SHARED_HOSTS": "agent.example.com, judge.example.com:443"},
+    )
+    await validate_checker_for_submit(
+        HttpChecker(url="http://judge.example.com:443/check"), explicit, pool=POOL, target=target
+    )

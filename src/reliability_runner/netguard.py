@@ -39,8 +39,7 @@ from urllib.parse import urlsplit
 import httpcore
 import httpx
 
-from reliability_runner.config import Settings
-from reliability_runner.models import MAX_DETAIL_CHARS
+from reliability_runner.config import Settings, check_punycode_labels
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 Resolver = Callable[[str, int], Awaitable[list[str]]]
@@ -282,7 +281,13 @@ def parse_endpoint(url: str, allow_private: bool) -> Endpoint:
         raise GuardError("URL must use http or https")
     if parsed.userinfo or "@" in netloc:
         raise GuardError("URL must not contain credentials")
-    host = parsed.host.rstrip(".")
+    try:
+        # Decoding an internationalized name can fail (an invalid xn-- label).
+        # The parser decodes only a first xn-- label; every one is checked.
+        host = parsed.host.rstrip(".")
+        check_punycode_labels(parsed.raw_host.decode("ascii"))
+    except ValueError as exc:
+        raise GuardError(f"invalid URL: {exc}") from None
     if not host:
         raise GuardError("URL has no host")
     if "%" in host:
@@ -486,23 +491,52 @@ def _origin_text(origin: Endpoint) -> str:
     return f"{host}:{origin.port}"
 
 
+_UNBOUND = "unbound"
+_HTTPS_ONLY = "https only"
+_PORT_NOT_LISTED = "port not listed"
+
+
+def _binding_problem(settings: Settings, name: str, origin: Endpoint) -> str | None:
+    """The rule a secret ``name`` breaks at ``origin``, or None when it may go there.
+
+    The origin must be listed in RUNNER_SECRET_<NAME>_HOSTS (``host`` means
+    https on port 443 only, ``host:port`` that port). Cleartext http also
+    needs ``settings.allow_http_secrets`` and an entry that lists the port,
+    so a bare host entry never allows http, not even on port 443.
+    """
+    if not settings.secret_bound_to(name, origin.host, origin.port):
+        return _UNBOUND
+    if origin.scheme == "https":
+        return None
+    if not settings.allow_http_secrets:
+        return _HTTPS_ONLY
+    if not settings.secret_bound_to(name, origin.host, origin.port, port_listed=True):
+        return _PORT_NOT_LISTED
+    return None
+
+
 def origin_refusal(settings: Settings, name: str, origin: Endpoint) -> str | None:
     """Why the secret ``name`` may not go to ``origin``, or None when it may.
 
-    The origin must be listed in RUNNER_SECRET_<NAME>_HOSTS (``host`` means
-    port 443, ``host:port`` that port), and the scheme must be https unless
-    ``settings.allow_http_secrets``. The text names the variable, never its value.
+    See ``_binding_problem`` for the rule. The text names the variable, never its value.
     """
-    if not settings.secret_bound_to(name, origin.host, origin.port):
+    problem = _binding_problem(settings, name, origin)
+    if problem == _UNBOUND:
         return (
             f"environment variable {name} is not bound to this host and port "
             f"({_origin_text(origin)}; list it in {name}_HOSTS as host for port 443 "
             "or host:port)"
         )
-    if origin.scheme != "https" and not settings.allow_http_secrets:
+    if problem == _HTTPS_ONLY:
         return (
             f"environment variable {name} is only sent over https "
             "(RUNNER_ALLOW_HTTP_SECRETS=true allows http)"
+        )
+    if problem == _PORT_NOT_LISTED:
+        return (
+            f"environment variable {name} is sent over http only to an origin listed with "
+            f"its port ({_origin_text(origin)}; a bare host in {name}_HOSTS means https "
+            "on port 443)"
         )
     return None
 
@@ -563,16 +597,23 @@ def check_forwarding(names: Iterable[str], settings: Settings, origin: Endpoint)
     secret (``origin_refusal``). Raises GuardError naming the variable only.
     """
     for name in names:
-        if not settings.secret_bound_to(name, origin.host, origin.port):
+        problem = _binding_problem(settings, name, origin)
+        if problem == _UNBOUND:
             raise GuardError(
                 f"the target uses {name}, which is not bound to the checker origin "
                 f"{_origin_text(origin)}, so its output is not forwarded (list the origin "
                 f"in {name}_HOSTS)"
             )
-        if origin.scheme != "https" and not settings.allow_http_secrets:
+        if problem == _HTTPS_ONLY:
             raise GuardError(
                 f"the target uses {name}, which is only sent over https, so its output is "
                 "not forwarded to an http checker (RUNNER_ALLOW_HTTP_SECRETS=true allows http)"
+            )
+        if problem == _PORT_NOT_LISTED:
+            raise GuardError(
+                f"the target uses {name}, which is sent over http only to an origin listed "
+                f"with its port, so its output is not forwarded to {_origin_text(origin)} "
+                f"over http (a bare host in {name}_HOSTS means https on port 443)"
             )
 
 
@@ -745,18 +786,20 @@ def _identity_encoding(codings: Iterable[str]) -> bool:
 
 
 def describe_failure(exc: BaseException) -> str:
-    """Short, secret-free description of an outbound failure for a trial detail.
+    """Description of an outbound failure for a trial detail.
 
     Guard, connect and outbound errors carry messages built here or by the
     vetting backend. For any other httpx error only the class name is used,
-    because lower layers may quote header contents in their messages.
+    because lower layers may quote header contents in their messages. The
+    text is not cut here: the runner redacts it, then cuts it
+    (runner.stored_detail), so a secret value at the cut is masked whole.
     """
     if isinstance(exc, GuardError):
-        return f"blocked: {exc}"[:MAX_DETAIL_CHARS]
+        return f"blocked: {exc}"
     if isinstance(exc, OutboundError | SecretError):
-        return str(exc)[:MAX_DETAIL_CHARS]
+        return str(exc)
     if isinstance(exc, httpx.ConnectError):
-        return f"connection failed: {exc}"[:MAX_DETAIL_CHARS]
+        return f"connection failed: {exc}"
     if isinstance(exc, httpx.HTTPError):
         return f"HTTP error: {type(exc).__name__}"
     return f"error: {type(exc).__name__}"

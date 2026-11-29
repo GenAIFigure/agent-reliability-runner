@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
+
+import httpx
+import idna
 
 SECRET_PREFIX = "RUNNER_SECRET_"  # noqa: S105 (a name prefix, not a secret)
 # Shortest accepted nonempty RUNNER_SECRET_* value (Settings.from_env).
@@ -13,6 +17,15 @@ MIN_SECRET_CHARS = 8
 HOSTS_SUFFIX = "_HOSTS"
 # Replacement for a secret value in any text the runner stores or returns.
 REDACTED = "[redacted]"
+# Whole text stored instead when masking would still show a secret value: a
+# configured value occurs in the marker, or the marker and the text next to
+# it form one (see Settings.redact).
+WITHHELD = "detail withheld: masking it would still show a configured secret value"
+
+# RFC 6750 b64token, the form of a bearer token. The CLI applies the same
+# rule to the token it sends (cli._B64TOKEN), so a server token it would
+# refuse is refused here at startup.
+_B64TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off", ""}
@@ -47,21 +60,62 @@ def _int(env: Mapping[str, str], name: str, default: int, low: int, high: int) -
     return value
 
 
-def _normal_host(host: str) -> str:
-    """Host as the secret binding compares it: lower case, no trailing dot, IPv6 compressed."""
-    host = host.strip().rstrip(".").lower()
+def canonical_host(host: str) -> str:
+    """Host as the secret binding compares it. Raises ValueError.
+
+    IP literals in their compressed form; names in lower case without a
+    trailing dot and in their ASCII (IDNA) form, encoded by the same parser
+    that reads request URLs. So ``api.bücher.example``,
+    ``API.Bücher.example.`` and ``api.xn--bcher-kva.example`` are one host,
+    whether they come from a RUNNER_SECRET_<NAME>_HOSTS entry or a URL. A
+    name with an invalid punycode (``xn--``) label in any position is a
+    ValueError (``check_punycode_labels``).
+    """
+    host = host.strip().rstrip(".")
     try:
         return str(ipaddress.ip_address(host))
     except ValueError:
+        pass
+    if not host:
         return host
+    try:
+        encoded = httpx.URL(scheme="https", host=host).raw_host.decode("ascii")
+    except (httpx.InvalidURL, UnicodeError) as exc:
+        raise ValueError(f"not a valid host name: {exc}") from None
+    check_punycode_labels(encoded)
+    return encoded.lower()
+
+
+def check_punycode_labels(host: str) -> None:
+    """Raise ValueError when any ``xn--`` label of the ASCII ``host`` is not a valid A-label.
+
+    The URL parser checks such a label only when it is the first one, so
+    ``api.xn--a.example`` would otherwise pass. Every label is decoded with
+    the IDNA codec the URL parser uses, whatever its position or case.
+    """
+    for label in host.split("."):
+        if label[:4].lower() != "xn--":
+            continue
+        try:
+            idna.decode(label)
+        except (idna.IDNAError, UnicodeError) as exc:
+            raise ValueError(f"invalid punycode label {label!r}: {exc}") from None
 
 
 def parse_origin_entry(entry: str) -> tuple[str, int]:
-    """Parse one RUNNER_SECRET_<NAME>_HOSTS entry into (host, port).
+    """Parse one RUNNER_SECRET_<NAME>_HOSTS entry into (host, port); see ``parse_origin``."""
+    host, port, _ = parse_origin(entry)
+    return host, port
 
-    ``host`` means https on port 443; ``host:port`` means https on that port.
-    An IPv6 literal is written ``[addr]`` or ``[addr]:port`` (a bare IPv6
-    literal without brackets means port 443). Raises ValueError.
+
+def parse_origin(entry: str) -> tuple[str, int, bool]:
+    """Parse one RUNNER_SECRET_<NAME>_HOSTS entry into (host, port, port_listed).
+
+    ``host`` means https on port 443 only; ``host:port`` means that port,
+    and cleartext http on it too when allow_http_secrets is set
+    (``port_listed`` is True). An IPv6 literal is written ``[addr]`` or
+    ``[addr]:port`` (a bare IPv6 literal without brackets means port 443).
+    The host is in its ``canonical_host`` form. Raises ValueError.
     """
     entry = entry.strip()
     if not entry:
@@ -90,10 +144,12 @@ def parse_origin_entry(entry: str) -> tuple[str, int]:
         port = int(port_text)
     else:
         raise ValueError("the port must be a number from 1 to 65535")
-    host = _normal_host(host)
-    if not host or any(ch in host for ch in "/@?#[] \t"):
+    if not host.strip() or any(ch in host.strip() for ch in "/@?#[] \t"):
         raise ValueError("not a host name or address")
-    return host, port
+    host = canonical_host(host)
+    if not host:
+        raise ValueError("not a host name or address")
+    return host, port, port_text is not None
 
 
 def _list(env: Mapping[str, str], name: str) -> tuple[str, ...] | None:
@@ -113,9 +169,6 @@ class Settings:
     allow_private_networks: bool = False
     # Allow command targets (local programs). Off by default and off in the container.
     allow_command_targets: bool = False
-    # Allow a request that carries a RUNNER_SECRET_* value to use cleartext
-    # http. Off by default: secrets go over https only.
-    allow_http_secrets: bool = False
     # When set, argv[0] of a command target must be one of these.
     command_allowlist: tuple[str, ...] | None = None
     # Largest response body read from a target, checker or program output.
@@ -141,6 +194,13 @@ class Settings:
     eval_workers: int = 2
     eval_timeout_s: int = 2
     environ: Mapping[str, str] = field(default_factory=lambda: dict(os.environ), repr=False)
+    # Fields added after 0.1.0 are keyword-only, so a caller that passes the
+    # 0.1.0 fields by position keeps their meaning.
+    _: KW_ONLY
+    # Allow a request that carries a RUNNER_SECRET_* value to use cleartext
+    # http to an origin listed with its port. Off by default: secrets go over
+    # https only.
+    allow_http_secrets: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -148,6 +208,12 @@ class Settings:
         token = env.get("RUNNER_API_TOKEN") or None
         if token is not None and len(token) < 16:
             raise ConfigError("RUNNER_API_TOKEN must be at least 16 characters")
+        if token is not None and _B64TOKEN.fullmatch(token) is None:
+            # The name only: the value must not reach a log or a terminal.
+            raise ConfigError(
+                "RUNNER_API_TOKEN is not a valid bearer token: use letters, digits and "
+                "- . _ ~ + / only, optionally followed by = padding"
+            )
         for key, raw in env.items():
             if _is_secret_name(key) and raw and len(raw) < MIN_SECRET_CHARS:
                 # The name only: the value must not reach a log or a terminal.
@@ -204,24 +270,39 @@ class Settings:
     def secret_origins(self, name: str) -> frozenset[tuple[str, int]]:
         """(host, port) pairs listed in RUNNER_SECRET_<NAME>_HOSTS. Invalid entries are skipped
         (Settings.from_env refuses them at startup)."""
+        return frozenset((host, port) for host, port, _ in self._origin_entries(name))
+
+    def _origin_entries(self, name: str) -> set[tuple[str, int, bool]]:
         raw = self.environ.get(f"{name}{HOSTS_SUFFIX}", "")
-        origins: set[tuple[str, int]] = set()
+        entries: set[tuple[str, int, bool]] = set()
         for item in raw.split(","):
             if not item.strip():
                 continue
             try:
-                origins.add(parse_origin_entry(item))
+                entries.add(parse_origin(item))
             except ValueError:
                 continue
-        return frozenset(origins)
+        return entries
 
-    def secret_bound_to(self, name: str, host: str, port: int) -> bool:
+    def secret_bound_to(
+        self, name: str, host: str, port: int, *, port_listed: bool = False
+    ) -> bool:
         """True when RUNNER_SECRET_<NAME>_HOSTS lists ``host`` on ``port``.
 
-        An entry without a port means port 443. The scheme rule (https unless
+        An entry without a port means port 443. With ``port_listed`` only an
+        entry that names the port counts (cleartext http needs one). Hosts
+        are compared in their ``canonical_host`` form; a host that has none
+        is not bound. The rest of the scheme rule (https unless
         allow_http_secrets) is applied by the caller, which knows the scheme.
         """
-        return (_normal_host(host), port) in self.secret_origins(name)
+        try:
+            wanted = canonical_host(host)
+        except ValueError:
+            return False
+        return any(
+            entry_host == wanted and entry_port == port and (listed or not port_listed)
+            for entry_host, entry_port, listed in self._origin_entries(name)
+        )
 
     def secret_values(self) -> list[str]:
         """Every nonempty RUNNER_SECRET_* value, longest first, without duplicates."""
@@ -230,46 +311,68 @@ class Settings:
         }
         return sorted(values, key=lambda value: (-len(value), value))
 
-    def redact(self, text: str) -> str:
-        """Replace every occurrence of every nonempty RUNNER_SECRET_* value in ``text``.
+    def redact(self, text: str, limit: int | None = None) -> str:
+        """``text`` with every nonempty RUNNER_SECRET_* value masked, cut to ``limit``.
 
-        All occurrences of all values, overlapping ones included, are found in
-        the original text first; each run of covered characters becomes one
+        All occurrences of all values, overlapping ones included, are found
+        in the original text; each run of covered characters becomes one
         ``[redacted]``. So no value, however short, survives, and a shorter
         value that overlaps a longer one cannot leave part of the longer one
-        visible. Callers redact before they cut a text to its stored length.
+        visible. Existing marker text gets no exemption.
+
+        With ``limit`` the text is masked first and then cut, so a value that
+        straddles the cut leaves no prefix. Only the first ``limit + L - 1``
+        characters of ``text`` (L: the longest value) can reach the result,
+        enough for one masked value before the cut to shrink the text without
+        shortening the result; the next ``L - 1`` characters are scanned to
+        find values that start before that point. The work is bounded by
+        ``limit`` and the configured values, not by the length of ``text``.
+
+        Last, the result itself is checked: when it still holds a value (one
+        that occurs in the marker, or one that the marker and the text next
+        to it form), the whole result is WITHHELD instead, or the empty
+        string should a value occur in that text too. The result never
+        contains a configured value.
         """
+        if limit is not None and limit < 0:
+            raise ValueError("limit must not be negative")
         values = self.secret_values()
         if not values or not text:
-            return text
-        covered = bytearray(len(text))
+            return text if limit is None else text[:limit]
+        longest = len(values[0])
+        visible = len(text) if limit is None else min(len(text), limit + longest - 1)
+        window = text[: visible + longest - 1]
+        covered = bytearray(visible)
         for value in values:
-            start = text.find(value)
-            while start >= 0:
-                covered[start : start + len(value)] = b"\x01" * len(value)
-                start = text.find(value, start + 1)
-        if not any(covered):
-            return text
-        # An existing marker stays as it is, so redacting a text twice (the
-        # checker, then the runner) does not split the marker when a secret
-        # value happens to occur inside the word "[redacted]".
-        start = text.find(REDACTED)
-        while start >= 0:
-            covered[start : start + len(REDACTED)] = bytes(len(REDACTED))
-            start = text.find(REDACTED, start + len(REDACTED))
+            size = len(value)
+            # End of what this value already covers: each character is
+            # written at most once per value, however many matches overlap.
+            reach = 0
+            start = window.find(value)
+            while 0 <= start < visible:
+                begin = max(start, reach)
+                end = min(start + size, visible)
+                if begin < end:
+                    covered[begin:end] = b"\x01" * (end - begin)
+                reach = start + size
+                start = window.find(value, start + 1)
         parts: list[str] = []
         index = 0
-        while index < len(text):
+        while index < visible:
             if covered[index]:
-                while index < len(text) and covered[index]:
-                    index += 1
+                end = covered.find(b"\x00", index)
                 parts.append(REDACTED)
             else:
                 end = covered.find(b"\x01", index)
-                end = len(text) if end < 0 else end
-                parts.append(text[index:end])
-                index = end
-        return "".join(parts)
+                parts.append(text[index : visible if end < 0 else end])
+            index = visible if end < 0 else end
+        result = "".join(parts)
+        if limit is not None:
+            result = result[:limit]
+        for candidate in (result, WITHHELD if limit is None else WITHHELD[:limit]):
+            if not any(value in candidate for value in values):
+                return candidate
+        return ""
 
 
 def _is_secret_name(name: str) -> bool:

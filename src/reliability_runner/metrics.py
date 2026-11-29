@@ -18,10 +18,14 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
-from statistics import NormalDist
 
 from reliability_runner.gate import evaluate_gate
+
+# Z95 and wilson_interval live in models.py and are re-exported here: the run
+# spec check that refuses an unreachable pass_rate_lower minimum uses the same
+# bound as scoring.
 from reliability_runner.models import (
+    Z95,
     CaseMetrics,
     Counts,
     ErrorPolicy,
@@ -30,6 +34,7 @@ from reliability_runner.models import (
     Outcome,
     OverallMetrics,
     ScoreResult,
+    wilson_interval,
 )
 
 __all__ = [
@@ -44,9 +49,6 @@ __all__ = [
     "score_outcomes",
     "wilson_interval",
 ]
-
-# Two-sided 95% quantile of the standard normal distribution, 1.959963984540054.
-Z95 = NormalDist().inv_cdf(0.975)
 
 
 def _check_nck(n: int, c: int, k: int) -> None:
@@ -106,31 +108,6 @@ def pass_rate(c: int, n: int) -> float | None:
     if n == 0:
         return None
     return float(Fraction(c, n))
-
-
-def wilson_interval(c: int, n: int, z: float = Z95) -> tuple[float, float] | None:
-    """Wilson score interval for the proportion c / n, or None when n = 0.
-
-    center = (p + z^2 / 2n) / (1 + z^2 / n)
-    half   = z / (1 + z^2 / n) * sqrt(p (1 - p) / n + z^2 / 4n^2)
-
-    The bounds are clamped to [0, 1]. At c = 0 the lower bound is exactly 0 and
-    at c = n the upper bound is exactly 1, as in the closed form.
-    """
-    if n < 0 or c < 0 or c > n:
-        raise ValueError(f"need 0 <= c <= n, got c={c}, n={n}")
-    if not z > 0:
-        raise ValueError(f"z must be positive, got {z}")
-    if n == 0:
-        return None
-    p = c / n
-    z2 = z * z
-    denom = 1.0 + z2 / n
-    center = (p + z2 / (2 * n)) / denom
-    half = z / denom * math.sqrt(p * (1.0 - p) / n + z2 / (4 * n * n))
-    low = 0.0 if c == 0 else max(0.0, center - half)
-    high = 1.0 if c == n else min(1.0, center + half)
-    return (low, high)
 
 
 def count_outcomes(outcomes: Sequence[Outcome], policy: ErrorPolicy) -> Counts:

@@ -18,10 +18,17 @@ in a pool of long-lived worker processes with a hard wall-clock limit:
   OS refuses a pipe or a process, or no thread can be started to do the
   work) is retried with a growing pause, so the pool regains its size once
   the OS recovers;
+- every call handed to a pool thread is tracked by its own future, also when
+  the hand-off fails after the executor queued the call, so a retry never
+  runs next to a call that may still start, and no worker is lost or added;
 - a caller waits at most ``wait_timeout_s`` for a free worker and then gets
   EvalBusy (an EvalTimeout); a caller that passes ``bounded=False`` (a trial,
   which is bounded by the run time limit and cancellation instead) waits
-  until a worker is free.
+  until a worker is free;
+- close() stops and reaps every worker in a thread of its own, or in the
+  calling thread when no thread can be started (a failed start closes the
+  pool the same way), and a close that failed stops the rest on the next
+  call.
 
 Workers write no files and need no temporary directory, so they run under a
 read-only root file system as a non-root user. Workers ignore SIGINT and exit
@@ -43,14 +50,13 @@ import pickle
 import signal
 import threading
 import time
-import urllib.parse
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, wraps
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 import jsonschema
 import jsonschema.exceptions
@@ -58,7 +64,9 @@ import jsonschema.protocols
 import jsonschema.validators
 import referencing
 import referencing.exceptions
+import referencing.jsonschema
 import regex
+from jsonschema_specifications import REGISTRY as _BUNDLED_META_SCHEMAS  # type: ignore[import-untyped]
 
 from reliability_runner.config import Settings
 from reliability_runner.jsonpath import TooManyMatches, extract, validate_path
@@ -209,7 +217,11 @@ class EvalPool:
         self._idle: asyncio.Queue[_Worker | None] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._started = False
+        # Closed: no new work. Stopped: every worker reaped and the threads
+        # stopped, which a close that failed has not done yet.
         self._closed = False
+        self._stopped = False
+        self._stopping: asyncio.Future[None] | None = None
 
     @classmethod
     def from_settings(cls, settings: Settings) -> EvalPool:
@@ -243,12 +255,17 @@ class EvalPool:
             raise RuntimeError("the evaluation pool is already started")
         self._started = True
         self._idle = asyncio.Queue()
-        loop = asyncio.get_running_loop()
-        results = await asyncio.gather(
-            *(loop.run_in_executor(self._threads, self._spawn) for _ in range(self.workers)),
-            return_exceptions=True,
-        )
-        failure = next((r for r in results if isinstance(r, BaseException)), None)
+        spawns: list[asyncio.Future[_Worker]] = []
+        failure: BaseException | None = None
+        for _ in range(self.workers):
+            try:
+                spawns.append(asyncio.wrap_future(self._submit(self._spawn)))
+            except RuntimeError as exc:  # no thread, and the call will not run
+                failure = exc
+                break
+        results = await asyncio.gather(*spawns, return_exceptions=True)
+        if failure is None:
+            failure = next((r for r in results if isinstance(r, BaseException)), None)
         for result in results:
             if isinstance(result, _Worker):
                 self._idle.put_nowait(result)
@@ -260,20 +277,36 @@ class EvalPool:
         """Stop every worker and the pool threads. Safe to call more than once.
 
         Callers waiting in ``run`` get EvalError. When this returns, every
-        worker process has exited and been reaped.
+        worker process has exited and been reaped. The workers are stopped
+        in a thread of their own; when no thread can be started, in the
+        calling thread, which blocks the event loop meanwhile (each stop
+        waits at most _TERM_WAIT_S + _KILL_WAIT_S, then the pool threads
+        end). A close that raises has not stopped everything: the next call
+        stops what is left. Once everything is stopped, close returns at once.
         """
         with self._lock:
-            if self._closed:
-                return
+            first = not self._closed
             self._closed = True
-            processes = list(self._processes)
-        if self._idle is not None:
-            # Wakes every waiter in _acquire; each one puts it back for the next.
-            self._idle.put_nowait(None)
-        for task in list(self._tasks):
-            task.cancel()
+        if first:
+            if self._idle is not None:
+                # Wakes every waiter in _acquire; each one puts it back for the next.
+                self._idle.put_nowait(None)
+            for task in list(self._tasks):
+                task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
-        await _run_off_loop(lambda: self._shutdown_sync(processes))
+        while not self._stopped:
+            if self._stopping is None or self._stopping.done():
+                if self._stopping is not None:
+                    _consume(self._stopping)  # its error reached the close that awaited it
+                try:
+                    self._stopping = _run_off_loop(self._shutdown_sync)
+                except RuntimeError:  # can't start new thread
+                    log.warning("no thread to stop the evaluation workers; stopping them here")
+                    self._stopping = None
+                    self._shutdown_sync()
+                    continue
+            # Shielded: a caller that is cancelled leaves the stop running for the next one.
+            await asyncio.shield(self._stopping)
 
     def _stop_processes(self, processes: Iterable[BaseProcess]) -> None:
         """Terminate, then kill, and reap ``processes``. Blocks; runs in a thread."""
@@ -303,7 +336,14 @@ class EvalPool:
                 except ValueError:
                     log.warning("evaluation worker %s did not exit after SIGKILL", process.pid)
 
-    def _shutdown_sync(self, processes: Iterable[BaseProcess]) -> None:
+    def _shutdown_sync(self) -> None:
+        """Stop and reap every worker and stop the pool threads, then set _stopped. Blocks.
+
+        A process leaves the pool's records only once it is reaped, so after
+        a failure a second call stops whatever the first one left.
+        """
+        with self._lock:
+            processes = list(self._processes)
         self._stop_processes(processes)
         # Exchange threads return once their worker is gone; start threads see
         # the closed flag within a poll interval and stop their own process.
@@ -311,11 +351,51 @@ class EvalPool:
         with self._lock:
             leftover = list(self._processes)
             workers = list(self._workers)
-            self._processes.clear()
-            self._workers.clear()
         self._stop_processes(leftover)
+        with self._lock:
+            self._processes.difference_update(leftover)
+            self._workers.difference_update(workers)
         for worker in workers:
             worker.conn.close()
+        self._stopped = True
+
+    def _submit[T](self, fn: Callable[..., T], /, *args: Any) -> Future[T]:
+        """Hand ``fn(*args)`` to a pool thread; the future returned tracks that one call.
+
+        ThreadPoolExecutor.submit puts the call on its queue before it starts
+        a thread, so when no thread can be started (RuntimeError "can't start
+        new thread") the call can still run later, on a thread that becomes
+        free. The future returned here belongs to the call, not to submit: the
+        call claims it before it runs and does nothing once it is cancelled.
+        So a failed hand-off is withdrawn (cancelled) and raises RuntimeError,
+        and the caller may retry without a second copy ever running; when a
+        thread took the call first, the hand-off counts as done and the
+        future is returned. Cancelling the future (also through
+        asyncio.wrap_future) withdraws a call that no thread has taken yet.
+        """
+        future: Future[T] = Future()
+
+        @wraps(fn)  # keeps the name of fn, for tracebacks and tests
+        def call() -> None:
+            if not future.set_running_or_notify_cancel():
+                return  # withdrawn before a thread took it
+            try:
+                result = fn(*args)
+            except BaseException as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+
+        try:
+            self._threads.submit(call)
+        except RuntimeError:
+            if future.cancel():
+                raise
+        return future
+
+    async def _in_thread[T](self, fn: Callable[..., T], /, *args: Any) -> T:
+        """Run ``fn(*args)`` in a pool thread and wait for it (see _submit)."""
+        return await asyncio.wrap_future(self._submit(fn, *args))
 
     def _spawn(self) -> _Worker:
         """Start one worker and wait until it is ready. Blocks; runs in a pool thread.
@@ -347,7 +427,8 @@ class EvalPool:
         deadline = time.monotonic() + self._start_timeout_s
         try:
             while not self._closed and time.monotonic() < deadline:
-                if parent_conn.poll(0.1):
+                # Short polls notice close() soon; none waits past the deadline.
+                if parent_conn.poll(max(0.0, min(0.1, deadline - time.monotonic()))):
                     reply = pickle.loads(parent_conn.recv_bytes())  # noqa: S301 (our worker)
                     if reply == ("ready", process.pid):
                         worker = _Worker(process, parent_conn)
@@ -387,13 +468,16 @@ class EvalPool:
             raise ValueError("unknown evaluation task")
         limit = self.wait_timeout_s if wait_timeout_s is None else wait_timeout_s
         worker = await self._acquire(limit if bounded else None)
-        loop = asyncio.get_running_loop()
         try:
-            future = loop.run_in_executor(
-                self._threads, _exchange, worker.conn, task, payload, self.timeout_s
+            future = asyncio.wrap_future(
+                self._submit(_exchange, worker.conn, task, payload, self.timeout_s)
             )
-        except RuntimeError:  # the executor is shut down: the pool is closing
-            raise EvalError("evaluation pool is closed") from None
+        except RuntimeError:
+            # Nothing was sent and nothing will be: the worker goes back as it was.
+            self._release(worker)
+            if self._closed:
+                raise EvalError("evaluation pool is closed") from None
+            raise EvalError("evaluation did not start: no thread is available") from None
         try:
             done, _ = await asyncio.wait({future}, timeout=self.timeout_s + _GRACE_S)
         except BaseException:
@@ -482,13 +566,17 @@ class EvalPool:
         OSError, EvalError and RuntimeError (for example "can't start new
         thread" when the executor cannot add a thread) are retried with a
         pause that doubles from 0.1 s up to _MAX_RESTART_DELAY_S, so a
-        transient shortage never loses a worker for good.
+        transient shortage never loses a worker for good. This task is the
+        only owner of the slot: one call at a time, each tracked by _submit,
+        so a retry never starts a second worker next to a spawn that was
+        queued and may still run, and the slot ends with exactly one worker.
+        Cancelled by close(), it withdraws a queued call; a spawn that already
+        runs sees the closed flag and stops its own process.
         """
-        loop = asyncio.get_running_loop()
         delay = 0.1
         while True:
             try:
-                await loop.run_in_executor(self._threads, self._stop_processes, [old.process])
+                await self._in_thread(self._stop_processes, [old.process])
                 break
             except RuntimeError:
                 if self._closed:
@@ -507,7 +595,7 @@ class EvalPool:
         delay = 0.1
         while not self._closed:
             try:
-                worker = await loop.run_in_executor(self._threads, self._spawn)
+                worker = await self._in_thread(self._spawn)
             except (EvalError, OSError, RuntimeError):
                 if self._closed:
                     return
@@ -532,6 +620,7 @@ def _worker_main(conn: Connection[Any, Any]) -> None:
     """Entry point of a worker process: answer tasks until the pipe closes."""
     # Ctrl+C reaches the whole process group; the parent decides when workers stop.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    _register_runner_classes()
     _warm_up()
     conn.send_bytes(pickle.dumps(("ready", os.getpid())))
     while True:
@@ -697,149 +786,533 @@ def _dialect(schema: Mapping[str, Any]) -> type[jsonschema.protocols.Validator]:
     raise ValueError("unsupported $schema (use draft-07 or 2020-12)")
 
 
-# Keywords whose values hold subschemas, per dialect. Every other keyword
-# value (const, enum, default, examples, required, unknown annotations and
-# so on) is instance data or a plain value, never walked as a schema.
-_ONE_SUBSCHEMA = {
-    "2020-12": frozenset(
-        {
-            "additionalProperties",
-            "propertyNames",
-            "items",
-            "contains",
-            "not",
-            "if",
-            "then",
-            "else",
-            "unevaluatedItems",
-            "unevaluatedProperties",
-            "contentSchema",
-        }
-    ),
-    "7": frozenset(
-        {
-            "additionalItems",
-            "additionalProperties",
-            "propertyNames",
-            "items",
-            "contains",
-            "not",
-            "if",
-            "then",
-            "else",
-        }
-    ),
-}
-_SUBSCHEMA_LIST = {
-    "2020-12": frozenset({"allOf", "anyOf", "oneOf", "prefixItems"}),
-    # Draft 7 "items" may also be a list of schemas.
-    "7": frozenset({"allOf", "anyOf", "oneOf", "items"}),
-}
-_SUBSCHEMA_MAP = {
-    # "definitions" is not a 2020-12 keyword, but "$ref": "#/definitions/x"
-    # still resolves into it, so its members are treated as schemas.
-    "2020-12": frozenset(
-        {"properties", "patternProperties", "dependentSchemas", "$defs", "definitions"}
-    ),
-    # Draft 7 "dependencies" maps to a schema or to a list of property names.
-    "7": frozenset({"properties", "patternProperties", "definitions", "dependencies"}),
-}
-
-
-def _dialect_name(cls: type[jsonschema.protocols.Validator]) -> str:
-    return "7" if cls is jsonschema.Draft7Validator else "2020-12"
-
-
+# The registry the validator resolves references in: jsonschema adds the
+# bundled meta-schemas to the registry it is given, and the schema's own
+# resources go on top. It has no retrieve hook, so nothing is ever fetched.
+_VALIDATOR_REGISTRY: referencing.Registry[Any] = _BUNDLED_META_SCHEMAS.combine(_NO_RETRIEVAL)
+# Reference keywords; a dialect has the ones its validator class implements
+# (Draft 7 has no $dynamicRef).
 _REF_KEYWORDS = ("$ref", "$dynamicRef")
+# Applicators jsonschema applies through Validator.evolve, which keeps the
+# resolver of the schema they sit in, so their subschema resolves references
+# against that schema's base URI even when it has its own $id: "contains",
+# "not" and "if" in both dialects, and 2020-12 "unevaluatedItems" (applied
+# only while the evaluated items are collected). "oneOf" applies an entry
+# that way too once an earlier entry matched (its second pass), so every
+# entry after the first is checked both ways. Every other applicator goes
+# through Validator.descend, which enters the subschema's own $id.
+_PARENT_BASE = frozenset({"contains", "if", "not", "unevaluatedItems"})
+# Steps of the walk: a schema the validator applies, or a schema it reads
+# while it collects the items or properties that unevaluatedItems or
+# unevaluatedProperties may skip.
+_APPLY, _ITEMS, _PROPERTIES = "apply", "items", "properties"
+_UNEVALUATED_PATTERNS = "unevaluatedProperties together with patternProperties is not supported"
+# Most visits in one walk. A subschema is visited once per context it can be
+# reached in (base URI and dialect), and once more per collecting pass that
+# reads it, so a schema can need more visits than it has objects; one that
+# needs more than this is refused.
+_MAX_SCHEMA_VISITS = 200_000
+# What the validator raises for a reference or $id it cannot use. It raises
+# the same at trial time and applies nothing there, so the walk skips it. A
+# $schema it cannot use is refused instead (see _class_for).
+_UNUSABLE = (
+    referencing.exceptions.Unresolvable,
+    LookupError,
+    TypeError,
+    ValueError,
+    AttributeError,
+)
 
 
-def _json_pointer(document: Any, fragment: str) -> Any:
-    """The value at JSON pointer ``fragment`` (percent-decoded, without "#"), or None."""
-    if fragment == "":
-        return document
-    if not fragment.startswith("/"):
-        return None  # a plain-name anchor; see _subschemas
-    node = document
-    for part in fragment[1:].split("/"):
-        part = part.replace("~1", "/").replace("~0", "~")
-        if isinstance(node, dict) and part in node:
-            node = node[part]
-        elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
-            node = node[int(part)]
-        else:
-            return None
-    return node
+class _Resolver(Protocol):
+    """The part of a referencing resolver the walk uses (referencing does not export the class)."""
+
+    def lookup(self, ref: str) -> Any: ...
+
+    def in_subresource(self, subresource: referencing.Resource[Any]) -> _Resolver: ...
+
+    def dynamic_scope(self) -> Iterable[tuple[str, Any]]: ...
 
 
-def _subschemas(root: Any, dialect: str) -> Iterator[dict[str, Any]]:
-    """``root`` and every subschema the validator can reach from it.
+# (step, schema, resolver, base context, validator class, entered by). For
+# _APPLY the class is the one around the schema, which its own $schema may
+# change, and "entered by" is the class of the validator that descends into
+# the schema (Validator.descend), or None when the schema is applied with
+# its own class (the root, and Validator.evolve). See _ref_hides_siblings.
+_Step = tuple[
+    str,
+    Any,
+    _Resolver,
+    object,
+    type[jsonschema.protocols.Validator],
+    type[jsonschema.protocols.Validator] | None,
+]
 
-    Follows schema keywords and, since a reference makes its target a schema
-    wherever it sits (also under a non-schema key such as "x"), the JSON
-    pointer of every ``$ref`` and ``$dynamicRef`` into this document or one
-    of its embedded ``$id`` resources. Each object is visited once, so
-    reference cycles end. Plain-name anchors are not followed: the validator
-    only finds anchors in schema positions, which this walk visits anyway.
-    A reference to another document is not followed; with retrieval off it
-    cannot resolve and the check errors at trial time.
+
+@lru_cache(maxsize=len(_DIALECTS))
+def _ref_hides_siblings(cls: type[jsonschema.protocols.Validator]) -> bool:
+    """Whether ``cls`` applies only the $ref of a schema that has one.
+
+    Draft 7 ignores every keyword beside $ref, 2020-12 applies them all.
+    jsonschema decides this per class (its applicable_validators), with the
+    class of the validator that enters the schema: for a subschema it
+    descends into (an applicator's subschema, a reference's target) that is
+    the class of the schema around it, for one it applies through
+    Validator.evolve ("contains", "not", "if", a later oneOf entry) and for
+    the root it is the schema's own. The $schema beside $ref still picks the
+    class that applies $ref, and so the rule for its target. jsonschema does
+    not expose the rule, so the class is asked: a schema whose $ref allows
+    everything and whose const allows only 0 accepts 1 when const is ignored.
     """
-    seen: set[int] = set()
-    resources: dict[str, Any] = {}
-    # (node, base URI, the resource a fragment-only reference points into)
-    stack: list[tuple[Any, str, Any]] = [(root, "", root)]
-    # (absolute URI or "" for the current resource, fragment, base, resource)
-    pending: list[tuple[str, str, str, Any]] = []
+    probe = {"$ref": "#/definitions/any", "definitions": {"any": True}, "const": 0}
+    return bool(cls(probe, registry=_NO_RETRIEVAL).is_valid(1))
 
-    def follow(uri: str, fragment: str, base: str, resource: Any) -> bool:
-        if uri:
-            target = resources.get(uri)
-            if target is None:
-                return False
-            base, resource = uri, target
-        found = _json_pointer(resource, fragment)
-        if found is not None:
-            stack.append((found, base, resource))
-        return True
 
-    while True:
+def _dynamic_anchor_names(document: Any) -> frozenset[str]:
+    """Every string a "$dynamicAnchor" key holds anywhere in ``document`` (also in plain data)."""
+    names: set[str] = set()
+    stack = [document]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            name = value.get("$dynamicAnchor")
+            if isinstance(name, str):
+                names.add(name)
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            stack.extend(value)
+    return frozenset(names)
+
+
+def _runner_class(
+    cls: type[jsonschema.protocols.Validator],
+) -> type[jsonschema.protocols.Validator] | None:
+    """The runner's validator class for the dialect of ``cls``; None for another dialect."""
+    base = _DIALECTS.get(str(cls.META_SCHEMA.get("$id", "")).rstrip("#"))
+    return None if base is None else _safe_validator_class(base)
+
+
+def _class_for(
+    node: dict[str, Any], outer: type[jsonschema.protocols.Validator]
+) -> type[jsonschema.protocols.Validator]:
+    """The runner's class for the dialect the validator applies ``node`` in.
+
+    That is the dialect ``node`` names in its own $schema, else ``outer``.
+    jsonschema treats a $schema URI it does not know (or null) like no
+    $schema and applies the dialect around the subschema, which reads its
+    keywords in a dialect it did not ask for, and it fails at trial time on
+    a value it cannot look up (a number, a list, a malformed URI). So a
+    subschema that declares anything but a URI jsonschema maps to draft-07
+    or 2020-12 is refused. Raises ValueError.
+    """
+    if "$schema" not in node:
+        return outer
+    try:
+        declared = jsonschema.validators.validator_for(node, default=cast(Any, None))
+    except _UNUSABLE:
+        declared = None  # not a URI jsonschema can look up
+    cls = None if declared is None else _runner_class(declared)
+    if cls is None:
+        raise ValueError("unsupported $schema in a subschema (use draft-07 or 2020-12)")
+    return cls
+
+
+def _register_runner_classes() -> None:
+    """Make jsonschema use the runner's classes wherever a $schema names draft-07 or 2020-12.
+
+    jsonschema picks the class for every subschema it enters from that
+    subschema's own $schema (validator_for, called on each descend and
+    reference), also when a reference leads back to a root that declares
+    $schema. It picks among the classes registered for each meta-schema id,
+    by default its stock classes, whose pattern keywords use the re module.
+    Registering the runner's classes there (jsonschema.validators.validates,
+    the public hook for this) keeps every subschema on the regex engine. It
+    changes jsonschema for the whole process, so only workers call it.
+    """
+    for version, base in (
+        ("draft7", jsonschema.Draft7Validator),
+        ("draft2020-12", jsonschema.Draft202012Validator),
+    ):
+        # The stubs type the decorated class as an instance of their own _Validator.
+        jsonschema.validators.validates(version)(cast(Any, _safe_validator_class(base)))
+
+
+@lru_cache(maxsize=len(_DIALECTS))
+def _specification(cls: type[jsonschema.protocols.Validator]) -> referencing.Specification[Any]:
+    """Where the dialect of ``cls`` puts subschemas, $id and anchors.
+
+    The Specification jsonschema itself picks for the class (by the id of its
+    meta-schema), which it uses to resolve references and find embedded
+    resources.
+    """
+    return referencing.jsonschema.specification_with(str(cls.META_SCHEMA["$id"]))
+
+
+def _child_schemas(
+    node: dict[str, Any], cls: type[jsonschema.protocols.Validator]
+) -> Iterator[tuple[str, int, Any]]:
+    """The subschemas of ``node`` in the dialect of ``cls``, as (keyword, position, subschema).
+
+    These are the subresource positions of the dialect's Specification: the
+    applicators, and $defs, definitions and contentSchema, which apply only
+    through a reference. A keyword of another dialect is plain data (Draft 7
+    has no prefixItems or $defs, 2020-12 no additionalItems), and so is every
+    other keyword value (const, enum, examples, unknown keywords). Each
+    keyword is read on its own, so a malformed value, which the validator
+    cannot apply either, does not hide the others. The position is the
+    index within the keyword's value (the entry of a list such as oneOf).
+    """
+    specification = _specification(cls)
+    for key, value in node.items():
+        try:
+            children = list(specification.subresources_of({key: value}))
+        except (AttributeError, TypeError):
+            continue
+        for position, child in enumerate(children):
+            yield key, position, child
+    # The Specification lists Draft 7 "dependencies" only when the first value
+    # is a schema; the validator applies every value that is one.
+    dependencies = node.get("dependencies")
+    if "dependencies" in cls.VALIDATORS and isinstance(dependencies, dict):
+        for position, child in enumerate(dependencies.values()):
+            yield "dependencies", position, child
+
+
+def _base_context(resolver: _Resolver) -> object:
+    """What decides where references from a schema resolve: its base URI, by its effects.
+
+    referencing keeps a resolver's base URI private, so the walk identifies
+    it by what two lookups see: the document at the base URI without its
+    fragment (what "" resolves to, and what every reference with a path
+    resolves against) and the document the base itself names (what "#"
+    resolves to, and what every fragment-only reference resolves in). A
+    document is held under one URI only, so two resolvers that see the same
+    documents resolve every reference the same way. A base that names no
+    document gets a context of its own, never shared, so nothing is skipped.
+    """
+    seen: list[int | None] = []
+    for probe in ("", "#"):
+        try:
+            seen.append(id(resolver.lookup(probe).contents))
+        except _UNUSABLE:
+            seen.append(None)
+    if seen == [None, None]:
+        return object()
+    return tuple(seen)
+
+
+def _descended(
+    child: Any, resolver: _Resolver, context: object, cls: type[jsonschema.protocols.Validator]
+) -> _Step | None:
+    """``child`` as Validator.descend applies it, entering its own $id; None if it cannot."""
+    if not isinstance(child, dict):
+        return None  # true, false, absent, or a value the validator cannot apply
+    try:
+        inner = resolver.in_subresource(_specification(cls).create_resource(child))
+    except _UNUSABLE:
+        return None  # the validator raises the same at trial time
+    return (_APPLY, child, inner, context if inner is resolver else _base_context(inner), cls, cls)
+
+
+def _is_dynamic_anchor(registry: referencing.Registry[Any], uri: str, name: str) -> bool:
+    """Whether the resource at ``uri`` defines the dynamic anchor ``name``, as lookups see it."""
+    try:
+        anchor = registry.anchor(uri, name).value
+    except _UNUSABLE:
+        return False
+    return isinstance(anchor, referencing.jsonschema.DynamicAnchor)
+
+
+class _SchemaWalk:
+    """Every schema the validator can apply, from one root schema (see _subschemas)."""
+
+    def __init__(self, root: dict[str, Any], cls: type[jsonschema.protocols.Validator]) -> None:
+        resource = _specification(cls).create_resource(root)
+        # As the validator does: the root is registered under its $id, or "".
+        resolver: _Resolver = _VALIDATOR_REGISTRY.resolver_with_root(resource)
+        outer = _runner_class(cls)
+        if outer is None:
+            raise ValueError("unsupported $schema (use draft-07 or 2020-12)")
+        self._root: _Step = (_APPLY, root, resolver, _base_context(resolver), outer, None)
+        self._registry = _VALIDATOR_REGISTRY.with_resource(resource.id() or "", resource)
+        self._crawled: referencing.Registry[Any] | None = None
+        self._crawl_done = False
+        # Names of the dynamic anchors the schema can define, and whether the
+        # resource at a URI defines the one of a name.
+        self._anchor_names = _dynamic_anchor_names(root)
+        self._holders: dict[tuple[str, str], bool] = {}
+
+    def nodes(self) -> Iterator[tuple[dict[str, Any], type[jsonschema.protocols.Validator]]]:
+        """Each schema object with the validator class that applies it, once per pair.
+
+        A schema of which the validator applies only $ref (see
+        _ref_hides_siblings) is not listed: none of its other keywords is
+        used. Its reference is followed.
+        """
+        Class = type[jsonschema.protocols.Validator]
+        stack: list[_Step] = [self._root]
+        visited: set[tuple[str, int, object, Class, bool, object]] = set()
+        reported: set[tuple[int, Class]] = set()
         while stack:
-            current, base, resource = stack.pop()
-            if not isinstance(current, dict) or id(current) in seen:
-                continue  # true, false, a value check_schema refused, or seen
-            seen.add(id(current))
-            ident = current.get("$id")
-            # A draft 7 "$id" of "#name" is an anchor, not a new base URI.
-            if isinstance(ident, str) and not (dialect == "7" and ident.startswith("#")):
-                base = urllib.parse.urldefrag(urllib.parse.urljoin(base, ident)).url
-                resource = current
-                resources.setdefault(base, current)
-            yield current
-            for key, value in current.items():
-                if key in _ONE_SUBSCHEMA[dialect]:
-                    stack.append((value, base, resource))
-                if key in _SUBSCHEMA_LIST[dialect] and isinstance(value, list):
-                    stack.extend((item, base, resource) for item in value)
-                if key in _SUBSCHEMA_MAP[dialect] and isinstance(value, dict):
-                    stack.extend((item, base, resource) for item in value.values())
-                if key in _REF_KEYWORDS and isinstance(value, str):
-                    uri, fragment = urllib.parse.urldefrag(urllib.parse.urljoin(base, value))
-                    if uri == base:
-                        uri = ""
-                    fragment = urllib.parse.unquote(fragment)
-                    if not follow(uri, fragment, base, resource):
-                        pending.append((uri, fragment, base, resource))
-        # A reference to an embedded resource seen later in the walk.
-        waiting, pending = pending, []
-        for item in waiting:
-            if not follow(*item):
-                pending.append(item)
-        if not stack:
-            return
+            step, node, resolver, context, cls, entered_by = stack.pop()
+            if not isinstance(node, dict):
+                continue  # true, false, or a value the validator cannot apply
+            only_ref = False
+            if step == _APPLY:
+                # As in the validator, a subschema with its own $schema is
+                # applied in that dialect (and any other $schema is refused).
+                cls = _class_for(node, cls)
+                only_ref = node.get("$ref") is not None and _ref_hides_siblings(entered_by or cls)
+            key = (step, id(node), context, cls, only_ref, self._scope(resolver))
+            if key in visited:
+                continue
+            if len(visited) >= _MAX_SCHEMA_VISITS:
+                raise ValueError(
+                    f"JSON Schema needs more than {_MAX_SCHEMA_VISITS} subschema visits to check"
+                )
+            visited.add(key)
+            if step != _APPLY:
+                stack.extend(self._collected(step, node, resolver, context, cls))
+                continue
+            if only_ref:
+                stack.extend(self._references(node, cls, resolver, ("$ref",)))
+                continue
+            if (id(node), cls) not in reported:
+                reported.add((id(node), cls))
+                yield node, cls
+            stack.extend(self._applied(node, resolver, context, cls))
+
+    def _applied(
+        self,
+        node: dict[str, Any],
+        resolver: _Resolver,
+        context: object,
+        cls: type[jsonschema.protocols.Validator],
+    ) -> Iterator[_Step]:
+        """What the validator applies next when it applies ``node`` with ``resolver``.
+
+        Each subschema comes with the resolver its applicator gives it: the
+        one of ``node`` for the _PARENT_BASE applicators and for later oneOf
+        entries (applied through Validator.evolve, with their own class), its
+        own $id for every other one (entered through Validator.descend by
+        ``cls``, also oneOf entries, which the first pass enters), so a
+        reference inside resolves where the validator resolves it. Then the
+        targets of the references of ``node``, and the collecting passes of
+        unevaluatedItems and unevaluatedProperties.
+        """
+        for keyword, position, child in _child_schemas(node, cls):
+            if not isinstance(child, dict):
+                continue
+            if keyword in _PARENT_BASE or (keyword == "oneOf" and position > 0):
+                yield (_APPLY, child, resolver, context, cls, None)
+            if keyword not in _PARENT_BASE:
+                entered = _descended(child, resolver, context, cls)
+                if entered is not None:
+                    yield entered
+        yield from self._references(node, cls, resolver, _REF_KEYWORDS)
+        for step, keyword in ((_ITEMS, "unevaluatedItems"), (_PROPERTIES, "unevaluatedProperties")):
+            if keyword in node and keyword in cls.VALIDATORS:
+                yield (step, node, resolver, context, cls, None)
+
+    def _collected(
+        self,
+        step: str,
+        node: dict[str, Any],
+        resolver: _Resolver,
+        context: object,
+        cls: type[jsonschema.protocols.Validator],
+    ) -> Iterator[_Step]:
+        """What the validator applies while it collects what ``node`` evaluated.
+
+        unevaluatedItems and unevaluatedProperties first collect the items or
+        properties their schema evaluated, with jsonschema's
+        find_evaluated_item_indexes_by_schema and
+        find_evaluated_property_keys_by_schema (jsonschema/_utils.py). These
+        read the schema below the keyword (if, then, else, allOf, anyOf,
+        oneOf, and dependentSchemas for properties) with the validator of
+        the schema that holds the keyword, so its base URI and dialect stay
+        in use there whatever $id or $schema those subschemas declare; only
+        a reference ($ref and $dynamicRef in every dialect, also beside
+        other keywords) moves to the resolver and dialect of its target.
+        They apply "if", "contains" and "unevaluatedItems" with that resolver
+        (Validator.evolve) and enter the subschemas of allOf, anyOf, oneOf,
+        additionalProperties and unevaluatedProperties from it
+        (Validator.descend). The properties pass matches patternProperties
+        with the re module, so a patternProperties it reads is refused.
+        """
+        if step == _ITEMS and "items" in node:
+            return  # every item counts as evaluated; nothing else is read
+        for keyword in _REF_KEYWORDS:
+            ref = node.get(keyword)
+            if not isinstance(ref, str):
+                continue
+            found = self._target(ref, resolver)
+            if found is not None and isinstance(found[0], dict):
+                target, target_resolver = found
+                target_context = _base_context(target_resolver)
+                yield (
+                    step,
+                    target,
+                    target_resolver,
+                    target_context,
+                    _class_for(target, cls),
+                    None,
+                )
+        if step == _PROPERTIES:
+            for keyword in ("additionalProperties", "unevaluatedProperties"):
+                entered = _descended(node.get(keyword), resolver, context, cls)
+                if entered is not None:
+                    yield entered
+            if "patternProperties" in node:
+                raise ValueError(_UNEVALUATED_PATTERNS)
+            dependent = node.get("dependentSchemas")
+            if isinstance(dependent, dict):
+                for child in dependent.values():
+                    yield (step, child, resolver, context, cls, None)
+        else:
+            for keyword in ("contains", "unevaluatedItems"):
+                if keyword in node:
+                    yield (_APPLY, node[keyword], resolver, context, cls, None)
+        if "if" in node:
+            yield (_APPLY, node["if"], resolver, context, cls, None)
+            for keyword in ("if", "then", "else"):
+                if keyword in node:
+                    yield (step, node[keyword], resolver, context, cls, None)
+        for keyword in ("allOf", "oneOf", "anyOf"):
+            children = node.get(keyword)
+            if not isinstance(children, list):
+                continue
+            for child in children:
+                entered = _descended(child, resolver, context, cls)
+                if entered is not None:
+                    yield entered
+                yield (step, child, resolver, context, cls, None)
+
+    def _references(
+        self,
+        node: dict[str, Any],
+        cls: type[jsonschema.protocols.Validator],
+        resolver: _Resolver,
+        keywords: Iterable[str],
+    ) -> Iterator[_Step]:
+        """The targets of the ``keywords`` references of ``node``, as the validator applies them.
+
+        The validator of ``node`` (class ``cls``) descends into each target
+        with the resolver its lookup returns.
+        """
+        for keyword in keywords:
+            ref = node.get(keyword)
+            if keyword in cls.VALIDATORS and isinstance(ref, str):
+                found = self._target(ref, resolver)
+                if found is not None:
+                    target, target_resolver = found
+                    yield (
+                        _APPLY,
+                        target,
+                        target_resolver,
+                        _base_context(target_resolver),
+                        cls,
+                        cls,
+                    )
+
+    def _target(self, ref: str, resolver: _Resolver) -> tuple[Any, _Resolver] | None:
+        """The schema ``ref`` resolves to from ``resolver``, with the resolver used there.
+
+        This is the validator's own lookup, also for a reference to a dynamic
+        anchor: referencing picks the anchor in the dynamic scope that
+        ``resolver`` carries, which the walk tells apart (see _scope). None
+        when the validator cannot resolve ``ref``.
+        """
+        try:
+            resolved = resolver.lookup(ref)
+        except _UNUSABLE:
+            return None
+        return resolved.contents, resolved.resolver
+
+    def _scope(self, resolver: _Resolver) -> object:
+        """What decides, besides the base URI, where the references below ``resolver`` lead.
+
+        A reference to a dynamic anchor resolves to the anchor of that name in
+        the outermost resource of the dynamic scope that defines one, else to
+        the anchor it names. The dynamic scope is the base URIs the
+        evaluation left by a reference on its way here (referencing's
+        Resolver.dynamic_scope); the resolvers of the walk carry it, as the
+        validator's do, because the walk makes the same lookups. A resource
+        that enters later never becomes the outermost one, so what can change
+        a result is, per anchor name the schema uses, the outermost resource
+        that defines it, and whether the scope is still empty (the first
+        reference from a resource adds that resource also when it stays
+        there). The walk visits a schema once per such scope it reaches it
+        with, so it takes every anchor the validator can pick and no other
+        one. None when the schema defines no dynamic anchor: then every
+        scope gives the same result (a bundled meta-schema's anchors stay
+        among the meta-schemas, which never refer to the schema).
+        """
+        if not self._anchor_names:
+            return None
+        uris = [uri for uri, _ in resolver.dynamic_scope()]
+        outermost: dict[str, str] = {}
+        for uri in reversed(uris):  # the outermost first
+            for name in self._anchor_names:
+                if name not in outermost and self._defines_dynamic_anchor(uri, name):
+                    outermost[name] = uri
+        return bool(uris), tuple(sorted(outermost.items()))
+
+    def _defines_dynamic_anchor(self, uri: str, name: str) -> bool:
+        """Whether the resource at ``uri`` defines the dynamic anchor ``name``."""
+        key = (uri, name)
+        if key not in self._holders:
+            registry = self._crawl()
+            self._holders[key] = registry is not None and _is_dynamic_anchor(registry, uri, name)
+        return self._holders[key]
+
+    def _crawl(self) -> referencing.Registry[Any] | None:
+        """The registry with every embedded resource and anchor; None when it cannot be built."""
+        if not self._crawl_done:
+            self._crawl_done = True
+            try:
+                self._crawled = self._registry.crawl()
+            except _UNUSABLE:
+                self._crawled = None  # the validator fails the same way on every anchor lookup
+        return self._crawled
 
 
-def _compile_schema_patterns(schema: dict[str, Any], dialect: str) -> None:
-    """Compile every ``pattern`` and ``patternProperties`` regex in a schema position."""
-    for node in _subschemas(schema, dialect):
+def _subschemas(
+    root: dict[str, Any], cls: type[jsonschema.protocols.Validator]
+) -> list[tuple[dict[str, Any], type[jsonschema.protocols.Validator]]]:
+    """Every schema object the validator can apply from ``root``, with its validator class.
+
+    The walk follows the validator itself: the dialect's Specification for
+    where subschemas sit, the validator class for which reference keywords
+    exist, the $schema of a subschema for its dialect, and the validator's
+    own registry and resolver for references, so a JSON pointer that crosses
+    an embedded $id resolves in that resource, as it does at trial time. A
+    reference makes its target a schema wherever it sits, also under a
+    non-schema key such as "x" or "examples". A schema of which the validator
+    applies only $ref (Draft 7 ignores the keywords beside $ref) is not
+    listed and its other keywords are not walked; its target is. Every
+    subschema is visited once per context it can be applied in (base URI,
+    dialect, and the dynamic scope when the schema defines a dynamic
+    anchor): a subschema with its own $id with the base URI its applicator
+    gives it (its own, or its parent's for "contains", "not", "if",
+    "unevaluatedItems" and later oneOf entries), the schemas the collecting
+    passes of unevaluatedItems and unevaluatedProperties apply with the base
+    URI and dialect of the schema that holds the keyword, and a reference to
+    a dynamic anchor with each dynamic scope it is reached with, so it leads
+    to the anchors the validator can pick there and not to the anchor of a
+    resource that is in no such scope. Reference cycles end. A reference to
+    another document is not followed: nothing is fetched, the reference
+    cannot resolve, and the check errors at trial time. Raises ValueError
+    for a subschema that declares a $schema other than draft-07 or 2020-12,
+    for a patternProperties that unevaluatedProperties matches with the re
+    module, and for a walk past _MAX_SCHEMA_VISITS.
+    """
+    return list(_SchemaWalk(root, cls).nodes())
+
+
+def _compile_schema_patterns(nodes: Iterable[dict[str, Any]]) -> None:
+    """Compile every ``pattern`` and ``patternProperties`` regex of the schemas ``nodes``."""
+    for node in nodes:
         pattern = node.get("pattern")
         if isinstance(pattern, str):
             _compile_regex(pattern, False)
@@ -858,16 +1331,16 @@ def _schema_class(schema: dict[str, Any]) -> type[jsonschema.protocols.Validator
         base.check_schema(schema)
     except jsonschema.exceptions.SchemaError as exc:
         raise ValueError(f"invalid JSON Schema at {_pointer(exc.path)}: {exc.validator}") from None
-    dialect = _dialect_name(base)
-    nodes = list(_subschemas(schema, dialect))
-    if any("unevaluatedProperties" in node for node in nodes) and any(
-        "patternProperties" in node for node in nodes
-    ):
+    nodes = _subschemas(schema, base)
+    if any(
+        "unevaluatedProperties" in node and "unevaluatedProperties" in cls.VALIDATORS
+        for node, cls in nodes
+    ) and any("patternProperties" in node for node, _ in nodes):
         # jsonschema evaluates patternProperties for unevaluatedProperties with
         # the re module directly, not through the keyword replacements above.
-        raise ValueError("unevaluatedProperties together with patternProperties is not supported")
+        raise ValueError(_UNEVALUATED_PATTERNS)
     try:
-        _compile_schema_patterns(schema, dialect)
+        _compile_schema_patterns(node for node, _ in nodes)
     except ValueError as exc:
         raise ValueError(f"invalid JSON Schema: {exc}") from None
     return _safe_validator_class(base)

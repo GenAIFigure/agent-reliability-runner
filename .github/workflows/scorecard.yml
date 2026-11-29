@@ -1,0 +1,48 @@
+name: scorecard
+
+# OpenSSF Scorecard. Results are published (badge and API) only for a public repository.
+# The Scorecard API accepts results only from a workflow without top-level env or
+# defaults, without workflow-level write permissions and with steps from its approved
+# actions only.
+on:
+  branch_protection_rule:
+  schedule:
+    - cron: "37 5 * * 2"
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  analysis:
+    # Results are accepted only from a public repository; skip while it is private.
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      # Uploads the results to code scanning.
+      security-events: write
+      # Signs the published results with the workflow's OIDC token.
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ossf/scorecard-action@fa7117db83c52d787ae5a89f350999701505d78e # v2.5.0
+        with:
+          results_file: results.sarif
+          results_format: sarif
+          publish_results: true
+      - name: Upload the results as an artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: scorecard-results
+          path: results.sarif
+          retention-days: 5
+      - name: Upload the results to code scanning
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          sarif_file: results.sarif

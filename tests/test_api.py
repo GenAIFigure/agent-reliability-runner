@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
+import threading
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -12,14 +15,16 @@ from urllib.parse import urlsplit
 
 import httpx
 import pytest
-from servers import make_settings, runner, spec_for, stub, wait_status
+from pydantic import ValidationError
+from servers import make_settings, runner, serve, spec_for, stub, wait_status
 
 from reliability_runner import app as app_module
 from reliability_runner import runner as runner_module
 from reliability_runner.app import create_app, host_of
-from reliability_runner.config import ConfigError
-from reliability_runner.models import MAX_DETAIL_CHARS
+from reliability_runner.config import ConfigError, Settings
+from reliability_runner.models import MAX_DETAIL_CHARS, Outcome, RunSpec, RunStatus
 from reliability_runner.runner import NO_ANSWER_ERROR
+from reliability_runner.store import Store, utc_now
 
 TERMINAL = {"completed", "cancelled", "failed"}
 TOKEN = "t0ken-for-tests-0123456789"
@@ -571,7 +576,7 @@ async def test_score_endpoint_with_the_article_matrix(tmp_path: Path) -> None:
 
 
 async def test_score_endpoint_refuses_numeric_outcomes(tmp_path: Path) -> None:
-    # Review finding 13: [1] once became [true] and passed a gate of pass_rate >= 1.
+    # [1] was once read as [true] and passed a gate of pass_rate >= 1.
     request = {
         "matrix": {"a": [1]},
         "k": [1],
@@ -583,7 +588,7 @@ async def test_score_endpoint_refuses_numeric_outcomes(tmp_path: Path) -> None:
 
 
 async def test_pass_rate_lower_min_1_is_422(tmp_path: Path) -> None:
-    # Review finding 14: the spec validator divided by 1 - min and answered 500.
+    # The spec validator once divided by 1 - min and answered 500.
     gate = {"scope": "every_case", "thresholds": [{"metric": "pass_rate_lower", "min": 1}]}
     spec = spec_for("http://127.0.0.1:9/agent", gate=gate)
     async with runner(make_settings(tmp_path)) as client:
@@ -592,7 +597,7 @@ async def test_pass_rate_lower_min_1_is_422(tmp_path: Path) -> None:
     assert "pass_rate_lower >= 1 can never pass" in response.json()["detail"]
 
 
-# --- review finding 8: queue admission before expensive validation --------------------------
+# --- queue admission before expensive validation --------------------------------------------
 
 
 class _CountingValidation:
@@ -687,6 +692,130 @@ async def test_rejected_or_cancelled_submission_releases_its_slot(
             await wait_status(client, good.json()["id"], TERMINAL)
 
 
+class _HeldValidation:
+    """Stands in for runner.validate_for_submit inside a real server thread.
+
+    Holds the first submission in validation until ``release`` is set and
+    records whether that validation was cancelled. Uses threading events:
+    the server runs its own event loop in another thread.
+    """
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.cancelled = threading.Event()
+        self.real = runner_module.validate_for_submit
+
+    async def __call__(self, spec: Any, settings: Any, pool: Any) -> None:
+        self.calls += 1
+        if self.calls == 1:
+            self.entered.set()
+            try:
+                while not self.release.is_set():
+                    await asyncio.sleep(0.01)
+            except asyncio.CancelledError:
+                self.cancelled.set()
+                raise
+        await self.real(spec, settings, pool)
+
+
+def _raw_post(path: str, body: bytes) -> bytes:
+    head = (
+        f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n\r\n"
+    )
+    return head.encode() + body
+
+
+async def test_client_that_closes_during_validation_frees_its_slot_and_creates_no_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, http_server: Any
+) -> None:
+    held = _HeldValidation()
+    monkeypatch.setattr(app_module, "validate_for_submit", held)
+    # One slot in all: a second submission is admitted only once the first gave it back.
+    settings = make_settings(tmp_path, max_active_runs=1, max_queued_runs=0)
+    spec = _regex_spec(f"{http_server.base}/echo")
+    with serve(create_app(settings)) as served:
+        port = urlsplit(served.base).port
+        assert port is not None
+        # Uvicorn, not the in-process client: the whole request is sent, then
+        # the connection is closed while the spec is still being validated.
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(_raw_post("/runs", json.dumps(spec).encode()))
+            assert await asyncio.to_thread(held.entered.wait, 10)
+        async with httpx.AsyncClient(base_url=served.base, timeout=10) as client:
+            deadline = time.monotonic() + 10
+            while True:
+                again = await client.post("/runs", json=spec)
+                if again.status_code != 429 or time.monotonic() > deadline:
+                    break
+                await asyncio.sleep(0.05)
+            # A submission still held in validation may go on now; a run it
+            # creates would show up in the list below.
+            held.release.set()
+            assert again.status_code == 202, again.text
+            run_id = again.json()["id"]
+            await wait_status(client, run_id, TERMINAL)
+            listed = (await client.get("/runs")).json()
+    assert held.cancelled.is_set()
+    assert [run["id"] for run in listed] == [run_id]
+    # The one trial of the admitted run; the abandoned submission called no target.
+    assert len(http_server.requests) == 1
+    assert held.calls == 2
+
+
+async def test_client_gone_after_validation_creates_no_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    validated = asyncio.Event()
+    real = runner_module.validate_for_submit
+
+    async def validate(spec: Any, settings: Any, pool: Any) -> None:
+        await real(spec, settings, pool)
+        validated.set()
+
+    monkeypatch.setattr(app_module, "validate_for_submit", validate)
+    app = create_app(make_settings(tmp_path, max_active_runs=1, max_queued_runs=0))
+
+    async def leaves_after_validation(scope: Any, receive: Any, send: Any) -> None:
+        # The server reports the disconnect only once validation is done: a
+        # receive() waiting during validation never returns, a later one
+        # answers "http.disconnect" at once.
+        body_read = False
+
+        async def gone_receive() -> dict[str, Any]:
+            nonlocal body_read
+            if not body_read:
+                message: dict[str, Any] = await receive()
+                body_read = not message.get("more_body", False)
+                return message
+            if not validated.is_set():
+                await asyncio.Event().wait()
+            return {"type": "http.disconnect"}
+
+        await app(scope, gone_receive, send)
+
+    with stub(seed=2026) as url:
+        spec = _regex_spec(url)
+        async with app.router.lifespan_context(app):
+            leaving_transport = httpx.ASGITransport(app=leaves_after_validation)
+            async with (
+                httpx.AsyncClient(transport=leaving_transport, base_url="http://runner") as leaving,
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://runner"
+                ) as client,
+            ):
+                dropped = await leaving.post("/runs", json=spec)
+                assert validated.is_set()
+                assert dropped.status_code == 499, dropped.text
+                assert (await client.get("/runs")).json() == []
+                # The slot is free again.
+                admitted = await client.post("/runs", json=spec)
+                assert admitted.status_code == 202, admitted.text
+                await wait_status(client, admitted.json()["id"], TERMINAL)
+
+
 async def test_checker_outside_the_secret_origins_is_422(tmp_path: Path) -> None:
     # The runner passes the target to the checker validation (forwarding policy):
     # an HTTP checker on an origin the target's secret is not bound to is refused.
@@ -708,3 +837,289 @@ async def test_checker_outside_the_secret_origins_is_422(tmp_path: Path) -> None
     assert response.json()["detail"].startswith("case check_order_status: checker:")
     assert secret not in response.text
     assert listed == []
+
+
+# --- runs stored by an earlier release ------------------------------------------------------
+
+# Accepted by 0.1.1 with n=1 (its closed-form bound met the tolerance); an all-pass
+# run with n=1 scores a lower bound below it, so admission now refuses it.
+EARLIER_RELEASE_MIN = 0.20654931437823754
+UNREACHABLE_AT_N1 = "cannot pass with n=1 (best 0.2065493143772375); it needs n >= 2"
+
+
+def _one_case_spec(url: str, **overrides: Any) -> dict[str, Any]:
+    return spec_for(url, cases=spec_for("x")["cases"][:1], **overrides)
+
+
+def _stored_spec_json(spec: dict[str, Any], minimum: float | None = None) -> str:
+    """The spec JSON as 0.1.1 stored it: its validated model dumped, without today's rules.
+
+    With ``minimum``, the first gate threshold gets that minimum after validation.
+    """
+    data = RunSpec.model_validate(spec).model_dump(mode="json")
+    if minimum is not None:
+        data["gate"]["thresholds"][0]["min"] = minimum
+    return json.dumps(data, separators=(",", ":"))
+
+
+def _store_run(
+    settings: Settings,
+    spec_json: str,
+    trials: list[tuple[str, int, Outcome, str | None]],
+    status: RunStatus = RunStatus.COMPLETED,
+    gate: Any = None,
+    error: str | None = None,
+) -> str:
+    """Write a run and its trials straight into the database, as an earlier release did."""
+    run_id = "e" * 32
+    store = Store(settings.db_path)
+    store.open()
+    try:
+        store.create_run_sync(run_id, "earlier", spec_json, len(trials), utc_now())
+        for case_id, trial, outcome, detail in trials:
+            store.add_trial_sync(run_id, case_id, trial, outcome, detail, 5)
+        store.set_status_sync(run_id, status, error, gate)
+    finally:
+        store.close()
+    return run_id
+
+
+async def test_a_run_stored_with_a_spec_admission_now_refuses_stays_readable(
+    tmp_path: Path,
+) -> None:
+    gate = {
+        "scope": "every_case",
+        "thresholds": [{"metric": "pass_rate_lower", "min": 0.2}],
+    }
+    spec = _one_case_spec("http://127.0.0.1:9/agent", n=1, k=[1], gate=gate)
+    settings = make_settings(tmp_path)
+    case_id = spec["cases"][0]["id"]
+    run_id = _store_run(
+        settings,
+        _stored_spec_json(spec, EARLIER_RELEASE_MIN),
+        [(case_id, 0, Outcome.PASSED, None)],
+        gate="fail",
+    )
+    async with runner(settings) as client:
+        view = await client.get(f"/runs/{run_id}")
+        trials = await client.get(f"/runs/{run_id}/trials")
+        junit_cases = await client.get(f"/runs/{run_id}/junit.xml")
+        junit_trials = await client.get(f"/runs/{run_id}/junit.xml?layout=trials")
+        listed = (await client.get("/runs")).json()
+        # The same spec submitted now is refused by the admission rule.
+        spec["gate"]["thresholds"][0]["min"] = EARLIER_RELEASE_MIN
+        submitted = await client.post("/runs", json=spec)
+        after = (await client.get("/runs")).json()
+    assert view.status_code == 200, view.text
+    body = view.json()
+    assert body["status"] == "completed"
+    assert body["gate"] == "fail"
+    assert listed[0]["gate"] == "fail"
+    checks = body["score"]["gate"]["checks"]
+    assert [check["ok"] for check in checks] == [False]
+    assert checks[0]["min"] == EARLIER_RELEASE_MIN
+    assert trials.status_code == 200, trials.text
+    assert [row["outcome"] for row in trials.json()] == ["passed"]
+    for junit in (junit_cases, junit_trials):
+        assert junit.status_code == 200, junit.text
+        root = ET.fromstring(junit.content)  # noqa: S314 (own serializer)
+        assert root.find("./testsuite[@name='(gate)']/testcase/failure") is not None
+    assert submitted.status_code == 422, submitted.text
+    assert UNREACHABLE_AT_N1 in submitted.json()["detail"]
+    with pytest.raises(ValidationError) as refused:
+        RunSpec.model_validate(spec)
+    assert submitted.json()["detail"] == refused.value.errors()[0]["msg"]
+    assert after == listed
+
+
+async def test_details_stored_by_an_earlier_release_are_masked_when_read(
+    tmp_path: Path,
+) -> None:
+    # 0.1.1 replaced the configured value "redacted" with the marker
+    # "[redacted]", which still shows it.
+    secret = "redacted"
+    stored = "x [redacted] y"
+    settings = make_settings(tmp_path, environ={"RUNNER_SECRET_X": secret})
+    spec = _one_case_spec("http://127.0.0.1:9/agent", n=2, k=[1])
+    case_id = spec["cases"][0]["id"]
+    run_id = _store_run(
+        settings,
+        _stored_spec_json(spec),
+        [(case_id, 0, Outcome.FAILED, stored), (case_id, 1, Outcome.ERRORED, stored)],
+    )
+    async with runner(settings) as client:
+        trials = await client.get(f"/runs/{run_id}/trials")
+        view = await client.get(f"/runs/{run_id}")
+        junit = await client.get(f"/runs/{run_id}/junit.xml?layout=trials")
+    assert trials.status_code == 200, trials.text
+    details = [row["detail"] for row in trials.json()]
+    shown = details[0]
+    assert shown != stored
+    assert secret not in shown
+    assert details == [shown, shown]
+    assert len(shown) <= MAX_DETAIL_CHARS
+    assert view.status_code == 200, view.text
+    assert junit.status_code == 200, junit.text
+    root = ET.fromstring(junit.content)  # noqa: S314 (own serializer)
+    messages = [
+        element.attrib["message"]
+        for element in root.iter()
+        if element.tag in ("failure", "error") and "message" in element.attrib
+    ]
+    assert messages == [shown, shown]
+    for response in (trials, view, junit):
+        assert secret not in response.text
+
+
+async def test_a_stored_run_error_is_masked_when_read(tmp_path: Path) -> None:
+    # A configured value that also occurs in a stored run error never leaves
+    # the service with it.
+    secret = "server restart"
+    settings = make_settings(tmp_path, environ={"RUNNER_SECRET_X": secret})
+    spec = _one_case_spec("http://127.0.0.1:9/agent", n=1, k=[1])
+    case_id = spec["cases"][0]["id"]
+    run_id = _store_run(
+        settings,
+        _stored_spec_json(spec),
+        [(case_id, 0, Outcome.PASSED, None)],
+        status=RunStatus.FAILED,
+        error="interrupted by a server restart",
+    )
+    async with runner(settings) as client:
+        view = await client.get(f"/runs/{run_id}")
+        junit = await client.get(f"/runs/{run_id}/junit.xml")
+    assert view.status_code == 200, view.text
+    assert view.json()["error"] == "interrupted by a [redacted]"
+    assert junit.status_code == 200, junit.text
+    root = ET.fromstring(junit.content)  # noqa: S314 (own serializer)
+    run_error = root.find("./testsuite[@name='(run)']/testcase/error")
+    assert run_error is not None
+    assert run_error.attrib["message"] == "run failed: interrupted by a [redacted]"
+    for response in (view, junit):
+        assert secret not in response.text
+
+
+async def test_junit_masks_a_value_that_xml_cleaning_would_complete(tmp_path: Path) -> None:
+    # XML 1.0 does not allow U+000B, so the report writes "?" in its place;
+    # the masking sees the text as written.
+    secret = "key?part"
+    stored = "saw key\x0bpart in the answer"
+    settings = make_settings(tmp_path, environ={"RUNNER_SECRET_X": secret})
+    spec = _one_case_spec("http://127.0.0.1:9/agent", n=1, k=[1])
+    case_id = spec["cases"][0]["id"]
+    run_id = _store_run(settings, _stored_spec_json(spec), [(case_id, 0, Outcome.FAILED, stored)])
+    async with runner(settings) as client:
+        junit = await client.get(f"/runs/{run_id}/junit.xml?layout=trials")
+    assert junit.status_code == 200, junit.text
+    root = ET.fromstring(junit.content)  # noqa: S314 (own serializer)
+    failure = root.find(f"./testsuite[@name='{case_id}']/testcase/failure")
+    assert failure is not None
+    assert failure.attrib["message"] == "saw [redacted] in the answer"
+    assert secret not in junit.text
+
+
+# The same stored text, with a configured value that holds the character XML
+# does not allow (U+000B, written as "?") or with one that the written "?"
+# completes. Neither may leave a part of the value in the report.
+SPLIT_STORED = "orchid\x0bmaple"
+SPLIT_SECRETS = {"in the stored text": "orchid\x0bmaple", "in the written text": "orchid?maple"}
+
+
+def _report_messages(content: bytes) -> dict[str, str]:
+    root = ET.fromstring(content)  # noqa: S314 (own serializer)
+    messages: dict[str, str] = {}
+    for suite in root.iter("testsuite"):
+        for testcase in suite.iter("testcase"):
+            for element in testcase:
+                if element.tag in ("failure", "error"):
+                    key = f"{suite.attrib['name']}/{testcase.attrib['name']}"
+                    messages[key] = element.attrib["message"]
+    return messages
+
+
+@pytest.mark.parametrize("layout", ["cases", "trials"])
+@pytest.mark.parametrize("secret", SPLIT_SECRETS.values(), ids=SPLIT_SECRETS.keys())
+async def test_junit_masks_a_value_on_either_side_of_xml_cleaning(
+    tmp_path: Path, layout: str, secret: str
+) -> None:
+    settings = make_settings(tmp_path, environ={"RUNNER_SECRET_X": secret})
+    spec = _one_case_spec("http://127.0.0.1:9/agent", n=2, k=[1])
+    case_id = spec["cases"][0]["id"]
+    run_id = _store_run(
+        settings,
+        _stored_spec_json(spec),
+        [
+            (case_id, 0, Outcome.FAILED, f"saw {SPLIT_STORED} here"),
+            (case_id, 1, Outcome.ERRORED, f"{SPLIT_STORED}"),
+        ],
+        status=RunStatus.FAILED,
+        error=f"stopped at {SPLIT_STORED}",
+    )
+    async with runner(settings) as client:
+        view = await client.get(f"/runs/{run_id}")
+        junit = await client.get(f"/runs/{run_id}/junit.xml?layout={layout}")
+    assert view.status_code == 200, view.text
+    assert secret not in view.json()["error"]
+    assert junit.status_code == 200, junit.text
+    expected = {"(run)/status": "run failed: stopped at [redacted]"}
+    if layout == "trials":
+        expected[f"{case_id}/trial-0"] = "saw [redacted] here"
+        expected[f"{case_id}/trial-1"] = "[redacted]"
+    assert _report_messages(junit.content) == expected
+    for part in ("orchid", "maple"):
+        assert part not in junit.text
+
+
+@pytest.mark.parametrize("secret", SPLIT_SECRETS.values(), ids=SPLIT_SECRETS.keys())
+async def test_junit_masks_a_split_value_before_the_run_error_is_cut(
+    tmp_path: Path, secret: str
+) -> None:
+    # The value straddles the cut at MAX_DETAIL_CHARS: it is masked whole first.
+    lead = "x" * (MAX_DETAIL_CHARS - len("run failed: ") - 8)
+    settings = make_settings(tmp_path, environ={"RUNNER_SECRET_X": secret})
+    spec = _one_case_spec("http://127.0.0.1:9/agent", n=1, k=[1])
+    case_id = spec["cases"][0]["id"]
+    run_id = _store_run(
+        settings,
+        _stored_spec_json(spec),
+        [(case_id, 0, Outcome.PASSED, None)],
+        status=RunStatus.FAILED,
+        error=f"{lead} {SPLIT_STORED} and more",
+    )
+    async with runner(settings) as client:
+        junit = await client.get(f"/runs/{run_id}/junit.xml")
+    assert junit.status_code == 200, junit.text
+    message = _report_messages(junit.content)["(run)/status"]
+    assert message == f"run failed: {lead} [redacted] and more"[:MAX_DETAIL_CHARS]
+    for part in ("orchid", "maple"):
+        assert part not in junit.text
+
+
+async def test_junit_masks_values_that_overlap_across_xml_cleaning(tmp_path: Path) -> None:
+    # "maple\x0bfern" occurs only in the stored text, "oak?maple" only in the
+    # written one; together they cover the whole stored value.
+    environ = {"RUNNER_SECRET_A": "maple\x0bfern", "RUNNER_SECRET_B": "oak?maple"}
+    stored = "oak\x0bmaple\x0bfern"
+    settings = make_settings(tmp_path, environ=environ)
+    spec = _one_case_spec("http://127.0.0.1:9/agent", n=1, k=[1])
+    case_id = spec["cases"][0]["id"]
+    run_id = _store_run(
+        settings,
+        _stored_spec_json(spec),
+        [(case_id, 0, Outcome.FAILED, f"saw {stored} here")],
+        status=RunStatus.FAILED,
+        error=f"stopped at {stored}",
+    )
+    async with runner(settings) as client:
+        cases = await client.get(f"/runs/{run_id}/junit.xml")
+        trials = await client.get(f"/runs/{run_id}/junit.xml?layout=trials")
+    assert cases.status_code == 200, cases.text
+    assert trials.status_code == 200, trials.text
+    assert _report_messages(cases.content) == {"(run)/status": "run failed: stopped at [redacted]"}
+    assert _report_messages(trials.content) == {
+        f"{case_id}/trial-0": "saw [redacted] here",
+        "(run)/status": "run failed: stopped at [redacted]",
+    }
+    for report in (cases, trials):
+        for part in ("oak", "maple", "fern"):
+            assert part not in report.text

@@ -17,6 +17,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StrictBool,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -30,36 +31,101 @@ MAX_PARALLELISM = 64
 MAX_TIMEOUT_S = 600.0
 # Largest k accepted by POST /score, where n comes from an imported matrix.
 MAX_SCORE_K = 1000
-_Z95 = NormalDist().inv_cdf(0.975)
+# Two-sided 95% quantile of the standard normal distribution, 1.959963984540054.
+Z95 = NormalDist().inv_cdf(0.975)
 # Absorbs float rounding at a gate boundary, so 4/10 = 0.4 meets min 0.4. The
 # gate (gate.py) and the run spec reachability check below use the same value.
 GATE_TOLERANCE = 1e-12
 
 
+def wilson_interval(c: int, n: int, z: float = Z95) -> tuple[float, float] | None:
+    """Wilson score interval for the proportion c / n, or None when n = 0.
+
+    center = (p + z^2 / 2n) / (1 + z^2 / n)
+    half   = z / (1 + z^2 / n) * sqrt(p (1 - p) / n + z^2 / 4n^2)
+
+    The bounds are clamped to [0, 1]. At c = 0 the lower bound is exactly 0 and
+    at c = n the upper bound is exactly 1, as in the closed form.
+
+    Scoring (metrics.py) and the run spec check below share this function, so
+    a minimum the spec accepts is met by the value the gate later compares.
+    """
+    if n < 0 or c < 0 or c > n:
+        raise ValueError(f"need 0 <= c <= n, got c={c}, n={n}")
+    if not z > 0:
+        raise ValueError(f"z must be positive, got {z}")
+    if n == 0:
+        return None
+    p = c / n
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2 * n)) / denom
+    half = z / denom * math.sqrt(p * (1.0 - p) / n + z2 / (4 * n * n))
+    low = 0.0 if c == 0 else max(0.0, center - half)
+    high = 1.0 if c == n else min(1.0, center + half)
+    return (low, high)
+
+
+def meets_minimum(value: float, minimum: float) -> bool:
+    """The gate's comparison: value is at least minimum, within GATE_TOLERANCE."""
+    return value >= minimum - GATE_TOLERANCE
+
+
 def best_lower_bound(n: int) -> float:
-    """Wilson lower bound when all of n trials pass: n / (n + z^2), below 1 for every n."""
-    return n / (n + _Z95 * _Z95)
+    """Wilson lower bound when all of n >= 1 counted trials pass, as scoring computes it.
+
+    Mathematically n / (n + z^2), below 1 for every n. The value comes from
+    wilson_interval itself, not from that closed form, because the two can
+    differ in the last bits and the gate compares the scored value.
+    """
+    bounds = wilson_interval(n, n)
+    if bounds is None:
+        raise ValueError("n must be at least 1")
+    return bounds[0]
+
+
+# best_lower_bound(n) for n = 1 .. MAX_N, the only counts a run spec can ask for.
+_ALL_PASS_LOWER = tuple(best_lower_bound(n) for n in range(1, MAX_N + 1))
 
 
 def lower_bound_reachable(n: int, minimum: float) -> bool:
     """Whether n passing trials meet a pass_rate_lower threshold, by the gate's own rule."""
-    return best_lower_bound(n) >= minimum - GATE_TOLERANCE
+    return meets_minimum(best_lower_bound(n), minimum)
 
 
 def trials_needed_for_lower_bound(minimum: float) -> int | None:
-    """Smallest n for which pass_rate_lower >= minimum can pass; None when no n can.
+    """Smallest n in 1 .. MAX_N whose all-pass run meets the minimum; None when none does.
 
-    Starts from the closed form n >= min z^2 / (1 - min) and corrects it by the
-    same comparison the gate uses, so the n named in a message is accepted.
+    A scan over the MAX_N precomputed all-pass bounds with the gate's own
+    comparison, so its cost is bounded and the n it names is accepted.
     """
-    if minimum >= 1 - GATE_TOLERANCE:
-        return None
-    need = max(1, math.ceil(minimum * _Z95 * _Z95 / (1 - minimum)))
-    while need > 1 and lower_bound_reachable(need - 1, minimum):
-        need -= 1
-    while not lower_bound_reachable(need, minimum):
-        need += 1
-    return need
+    for n, bound in enumerate(_ALL_PASS_LOWER, start=1):
+        if meets_minimum(bound, minimum):
+            return n
+    return None
+
+
+def format_bound(bound: float, minimum: float) -> str:
+    """bound to three decimals, or in full when three decimals would not read as below minimum."""
+    short = f"{bound:.3f}"
+    return short if float(short) < minimum else repr(bound)
+
+
+def _lower_bound_unreachable(n: int, minimum: float) -> str:
+    """Message for a pass_rate_lower minimum that n passing trials cannot meet."""
+    if minimum >= 1:
+        return "pass_rate_lower >= 1 can never pass"
+    best = best_lower_bound(n)
+    message = (
+        f"pass_rate_lower >= {minimum} cannot pass with n={n} (best {format_bound(best, minimum)})"
+    )
+    need = trials_needed_for_lower_bound(minimum)
+    if need is not None:
+        return f"{message}; it needs n >= {need}"
+    message = f"{message}; no n up to {MAX_N} reaches it"
+    if n == MAX_N:
+        return message
+    return f"{message} (n={MAX_N} gives at most {format_bound(_ALL_PASS_LOWER[-1], minimum)})"
 
 
 CASE_ID_PATTERN = r"^[A-Za-z0-9_.:\-]{1,128}$"
@@ -315,7 +381,7 @@ class RunSpec(_Strict):
         return _check_k_list(k)
 
     @model_validator(mode="after")
-    def _consistent(self) -> RunSpec:
+    def _consistent(self, info: ValidationInfo) -> RunSpec:
         if max(self.k) > self.n:
             # Checked before any trial runs, so a typo costs nothing.
             raise ValueError(f"every k must be at most n ({self.n})")
@@ -330,20 +396,45 @@ class RunSpec(_Strict):
             for threshold in self.gate.thresholds:
                 if threshold.k is not None and threshold.k not in self.k:
                     raise ValueError(f"gate uses k={threshold.k}, which is not in k")
-                if threshold.metric == "pass_rate_lower":
-                    # Best case: every trial passes; the Wilson lower bound is
-                    # n / (n + z^2), which is below 1 for every n, so min 1 is
-                    # refused first, without the closed form that divides by 1 - min.
-                    need = trials_needed_for_lower_bound(threshold.min)
-                    if need is None:
-                        raise ValueError("pass_rate_lower >= 1 can never pass")
-                    if not lower_bound_reachable(self.n, threshold.min):
-                        best = best_lower_bound(self.n)
-                        raise ValueError(
-                            f"pass_rate_lower >= {threshold.min} cannot pass with n={self.n} "
-                            f"(best {best:.3f}); it needs n >= {need}"
-                        )
+        if not (isinstance(info.context, dict) and info.context.get(_STORED_SPEC) is True):
+            check_admission(self)
         return self
+
+
+# Validation context key under which read_stored_spec reads a stored spec back.
+_STORED_SPEC = "reliability_runner.stored_spec"
+
+
+def check_admission(spec: RunSpec) -> None:
+    """The rules a new run spec must meet beyond its structure. Raises ValueError.
+
+    The one admission rule of the HTTP API, the CLI (both modes) and
+    RunManager.submit. RunSpec validation applies it, except when a stored
+    spec is read back (read_stored_spec): a rule added or tightened in a
+    later release belongs here, so every run an earlier release stored
+    stays readable.
+
+    A pass_rate_lower minimum must be reachable with the spec's n. Best case:
+    every trial passes. The check reuses the scoring path's bound and the
+    gate's comparison, so a spec is accepted exactly when an all-pass run
+    passes the gate.
+    """
+    if spec.gate is None:
+        return
+    for threshold in spec.gate.thresholds:
+        if threshold.metric == "pass_rate_lower" and not lower_bound_reachable(
+            spec.n, threshold.min
+        ):
+            raise ValueError(_lower_bound_unreachable(spec.n, threshold.min))
+
+
+def read_stored_spec(spec_json: str) -> RunSpec:
+    """A stored run spec as a RunSpec: its structure is validated, check_admission is not.
+
+    0.1.1 admitted some pass_rate_lower minima that the current rule refuses
+    (its bound came from a closed form); their runs are read back unchanged.
+    """
+    return RunSpec.model_validate_json(spec_json, context={_STORED_SPEC: True})
 
 
 # --- score request (imported success matrix) -----------------------------------

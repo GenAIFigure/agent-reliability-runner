@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import socket
@@ -17,10 +18,19 @@ import pydantic
 import pytest
 import pytest_asyncio
 
+from reliability_runner import targets as targets_module
 from reliability_runner.config import Settings
 from reliability_runner.evalpool import EvalPool
-from reliability_runner.models import Case, CommandTarget, HttpTarget, Outcome, Target
+from reliability_runner.models import (
+    MAX_DETAIL_CHARS,
+    Case,
+    CommandTarget,
+    HttpTarget,
+    Outcome,
+    Target,
+)
 from reliability_runner.netguard import make_client
+from reliability_runner.runner import stored_detail
 from reliability_runner.targets import (
     TrialFailure,
     call_target,
@@ -719,7 +729,7 @@ async def test_background_child_is_gone_after_a_normal_exit(client: httpx.AsyncC
     assert _wait_gone(pid)
 
 
-# --- review round 2: secrets bound to origins (F6) ----------------------------------------------
+# --- secrets bound to origins -------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -751,7 +761,7 @@ async def test_secret_bound_to_the_host_only_is_not_sent_to_another_port_or_over
     assert http_server.requests == []
 
 
-# --- review finding N2: the answer_path lookup of a trial waits for a free worker ----------
+# --- the answer_path lookup of a trial waits for a free worker -----------------------------
 
 
 async def test_answer_path_waits_for_a_busy_pool(client: httpx.AsyncClient) -> None:
@@ -763,3 +773,105 @@ async def test_answer_path_waits_for_a_busy_pool(client: httpx.AsyncClient) -> N
         answer = await call_target(target, CASE, 0, command_settings(), client, 10, pool=pool)
         await asyncio.gather(busy, return_exceptions=True)
     assert answer == 7
+
+
+# --- settings: positional order of the 0.1.0 fields --------------------------------------------
+
+# Settings fields in their 0.1.0 order. A caller that passes them by position
+# must get the same values as with 0.1.0.
+FIELDS_0_1_0 = (
+    "db_path",
+    "api_token",
+    "allow_private_networks",
+    "allow_command_targets",
+    "command_allowlist",
+    "max_response_bytes",
+    "max_request_bytes",
+    "checker_timeout_s",
+    "max_concurrency",
+    "max_active_runs",
+    "max_queued_runs",
+    "max_run_seconds",
+    "allow_anonymous",
+    "allowed_hosts",
+    "eval_workers",
+    "eval_timeout_s",
+    "environ",
+)
+
+
+async def test_settings_by_position_keep_the_0_1_0_meaning() -> None:
+    values: tuple[Any, ...] = (
+        "runs.db",
+        "t" * 16,
+        True,
+        True,
+        ("/usr/bin/agent",),
+        2048,
+        4096,
+        5,
+        8,
+        2,
+        10,
+        600,
+        False,
+        ("localhost",),
+        1,
+        3,
+        {"PATH": os.defpath},
+    )
+    settings = Settings(*values)
+    for name, value in zip(FIELDS_0_1_0, values, strict=True):
+        assert getattr(settings, name) == value, name
+    assert settings.allow_http_secrets is False
+    # The allowlist given by position restricts the program.
+    with pytest.raises(ValueError, match="ALLOWLIST"):
+        await validate(CommandTarget(argv=[sys.executable, "-c", "print(1)"]), settings)
+    # A field added after 0.1.0 is keyword-only.
+    with pytest.raises(TypeError):
+        Settings(*values, True)
+    assert Settings(*values, allow_http_secrets=True).allow_http_secrets is True
+    positional = [item.name for item in dataclasses.fields(Settings) if not item.kw_only]
+    assert tuple(positional) == FIELDS_0_1_0
+
+
+# --- details: redacted once, then cut ----------------------------------------------------------
+
+STRADDLING = "QZQZ-7777-QZQZ-7777"
+
+
+async def test_trial_failure_details_keep_a_straddling_secret_redactable() -> None:
+    settings = Settings(environ={"RUNNER_SECRET_S": STRADDLING})
+    for filler in range(MAX_DETAIL_CHARS - 30, MAX_DETAIL_CHARS + 2):
+        failure = targets_module._errored("y" * filler + STRADDLING)
+        stored = stored_detail(settings, failure.detail)
+        assert stored is not None
+        assert "Q" not in stored
+        assert "7" not in stored
+
+
+# --- cleartext needs an origin with an explicit port ----------------------------------------
+
+
+async def test_http_on_port_443_needs_an_explicit_port_entry_with_http_secrets_allowed() -> None:
+    target = HttpTarget(
+        url="http://agent.example.com:443/run", bearer_token_env="RUNNER_SECRET_NEW"
+    )
+    bare = Settings(
+        allow_http_secrets=True,
+        environ={"RUNNER_SECRET_NEW": "value-1234", "RUNNER_SECRET_NEW_HOSTS": "agent.example.com"},
+    )
+    with pytest.raises(ValueError, match="RUNNER_SECRET_NEW") as info:
+        await validate(target, bare)
+    assert "value-1234" not in str(info.value)
+    await validate(
+        HttpTarget(url="https://agent.example.com/run", bearer_token_env="RUNNER_SECRET_NEW"), bare
+    )
+    explicit = Settings(
+        allow_http_secrets=True,
+        environ={
+            "RUNNER_SECRET_NEW": "value-1234",
+            "RUNNER_SECRET_NEW_HOSTS": "agent.example.com:443",
+        },
+    )
+    await validate(target, explicit)

@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import gzip
 import ipaddress
+import random
 import socket
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -13,6 +15,7 @@ import pytest
 
 from reliability_runner import netguard
 from reliability_runner.config import ConfigError, Settings
+from reliability_runner.models import MAX_DETAIL_CHARS
 from reliability_runner.netguard import (
     CompressedResponse,
     GuardError,
@@ -35,6 +38,7 @@ from reliability_runner.netguard import (
     url_endpoint,
     vet_host,
 )
+from reliability_runner.runner import stored_detail
 
 AGENT = url_endpoint("https://agent.example.com/")
 H = url_endpoint("https://h/")
@@ -727,7 +731,7 @@ def test_secret_value_binding_rules() -> None:
     )
 
 
-# --- review round 2: secrets bound to origins (F6) ----------------------------------------------
+# --- secrets bound to origins -------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -821,7 +825,7 @@ def test_plain_header_checks() -> None:
         assert "bad" not in str(info.value)
 
 
-# --- review round 2: IPv6 gaps (F1) --------------------------------------------------------
+# --- IPv6 site-local and NAT64 local-use addresses -----------------------------------------
 
 
 @pytest.mark.parametrize("address", ["fec0::1", "fec0:1234::abcd", "feff:ffff::1"])
@@ -844,7 +848,7 @@ def test_nat64_local_use_prefix_blocked_in_every_mode(address: str) -> None:
         check_url_shape(f"https://[{address}]/", allow_private=True)
 
 
-# --- review round 2: no cookie storage or replay (F2) ------------------------------------------
+# --- no cookie storage or replay ---------------------------------------------------------------
 
 
 async def test_cookies_are_never_stored_or_replayed(
@@ -867,7 +871,7 @@ async def test_cookies_are_never_replayed_under_concurrency(
     assert len(local_client.cookies.jar) == 0
 
 
-# --- review round 2: redaction (F5) ------------------------------------------------------------
+# --- redaction ---------------------------------------------------------------------------------
 
 
 def test_redact_short_secrets() -> None:
@@ -896,7 +900,7 @@ def test_redact_ignores_empty_values_and_host_lists() -> None:
     assert settings.redact("key-123 at agent.example.com") == "[redacted] at agent.example.com"
 
 
-# --- review finding N3: a very short secret value is refused at startup --------------------
+# --- a very short secret value is refused at startup ---------------------------------------
 
 
 def test_short_secret_values_are_refused_by_name_only() -> None:
@@ -916,3 +920,347 @@ def test_short_secret_values_are_refused_by_name_only() -> None:
         }
     )
     assert settings.secret("RUNNER_SECRET_PIN") == "12345678"
+
+
+# --- redaction: the stored text never holds a secret or a part of one -----------------------
+
+MARKER = "[redacted]"
+# Characters of the filler text below; no test secret uses any of them.
+FILLER = "y"
+
+
+def _reference_masked(text: str, values: list[str], limit: int) -> str:
+    """The stored text as specified, built the slow and obvious way.
+
+    Every occurrence of every value in the whole text is covered, overlapping
+    ones included; only the first ``limit + longest - 1`` characters of the
+    text can reach the stored text; each run of covered characters becomes
+    one marker; the result is cut to ``limit``.
+    """
+    longest = max(len(value) for value in values)
+    covered = [False] * len(text)
+    for value in values:
+        for start in range(len(text) - len(value) + 1):
+            if text.startswith(value, start):
+                for index in range(start, start + len(value)):
+                    covered[index] = True
+    visible = min(len(text), limit + longest - 1)
+    parts: list[str] = []
+    index = 0
+    while index < visible:
+        if covered[index]:
+            while index < visible and covered[index]:
+                index += 1
+            parts.append(MARKER)
+        else:
+            parts.append(text[index])
+            index += 1
+    return "".join(parts)[:limit]
+
+
+def _random_secret_sets(rng: random.Random, alphabet: str) -> list[str]:
+    fragments = ["redacted", MARKER, "d]", "[r", "ed]a", "a[red", "acted]", "]", "["]
+    values: set[str] = set()
+    for _ in range(rng.randint(1, 4)):
+        if rng.random() < 0.4:
+            values.add(rng.choice(fragments))
+        else:
+            values.add("".join(rng.choice(alphabet) for _ in range(rng.randint(1, 9))))
+    return sorted(values)
+
+
+def _environ(values: list[str]) -> dict[str, str]:
+    return {f"RUNNER_SECRET_V{number}": value for number, value in enumerate(values)}
+
+
+def test_stored_details_never_hold_a_secret_for_random_texts_and_secrets() -> None:
+    rng = random.Random(20261129)
+    alphabet = "ab[]redct"
+    filler = [*alphabet, MARKER]
+    for _ in range(1500):
+        values = _random_secret_sets(rng, alphabet)
+        settings = Settings(environ=_environ(values))
+        # Lengths around the stored limit, so the cut falls at every position
+        # relative to a secret near it.
+        size = rng.randint(MAX_DETAIL_CHARS - 20, MAX_DETAIL_CHARS + 25)
+        pieces: list[str] = []
+        while sum(len(piece) for piece in pieces) < size:
+            pieces.append(rng.choice(values) if rng.random() < 0.3 else rng.choice(filler))
+        text = "".join(pieces)
+        stored = stored_detail(settings, text)
+        assert stored is not None
+        assert len(stored) <= MAX_DETAIL_CHARS
+        for value in values:
+            assert value not in stored, (values, text, stored)
+        expected = _reference_masked(text, values, MAX_DETAIL_CHARS)
+        if not any(value in expected for value in values):
+            # Nothing of a secret is visible: every covered character is masked.
+            assert stored == expected, (values, text)
+        # Stored again (a checker reason is redacted by the checker, then by
+        # the runner), the text still holds no secret.
+        again = stored_detail(settings, stored)
+        assert again is not None
+        for value in values:
+            assert value not in again
+
+
+def test_redact_with_a_limit_matches_the_specified_text_at_every_cut() -> None:
+    rng = random.Random(4242)
+    alphabet = "ab[]redct"
+    for _ in range(400):
+        values = _random_secret_sets(rng, alphabet)
+        settings = Settings(environ=_environ(values))
+        text = "".join(
+            rng.choice(values) if rng.random() < 0.3 else rng.choice(alphabet)
+            for _ in range(rng.randint(10, 40))
+        )
+        for limit in range(0, len(text) + 12):
+            out = settings.redact(text, limit=limit)
+            assert len(out) <= limit
+            for value in values:
+                assert value not in out, (values, text, limit, out)
+            expected = _reference_masked(text, values, limit)
+            if not any(value in expected for value in values):
+                assert out == expected, (values, text, limit)
+    # The call without a limit still masks the whole text.
+    whole = Settings(environ={"RUNNER_SECRET_A": "abcdefgh"})
+    assert whole.redact("abcdefgh " * 50) == "[redacted] " * 50
+
+
+def test_a_secret_equal_to_the_marker_word_is_never_stored() -> None:
+    settings = Settings(environ={"RUNNER_SECRET_WORD": "redacted"})
+    for text in ("the value was redacted", "already [redacted] here", "plain text"):
+        stored = stored_detail(settings, text)
+        assert stored is not None
+        assert "redacted" not in stored
+    marker = Settings(environ={"RUNNER_SECRET_WORD": MARKER})
+    stored = stored_detail(marker, f"a {MARKER} b")
+    assert stored is not None
+    assert MARKER not in stored
+
+
+def test_a_secret_formed_across_a_marker_boundary_is_never_stored() -> None:
+    # Masking the first value next to the following text would print "d]tail-end",
+    # the second value, although the text never held it.
+    after = Settings(environ={"RUNNER_SECRET_A": "key-AAAA-1", "RUNNER_SECRET_B": "d]tail-end"})
+    stored = stored_detail(after, "x key-AAAA-1tail-end y")
+    assert stored is not None
+    assert "d]tail-end" not in stored
+    assert "key-AAAA-1" not in stored
+    before = Settings(environ={"RUNNER_SECRET_A": "key-AAAA-1", "RUNNER_SECRET_B": "ab-x[red"})
+    stored = stored_detail(before, "ab-xkey-AAAA-1")
+    assert stored is not None
+    assert "ab-x[red" not in stored
+    assert "key-AAAA-1" not in stored
+
+
+STRADDLING = "QZQZ-7777-QZQZ-7777"
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda text: GuardError(text),
+        lambda text: SecretError(text),
+        lambda text: httpx.ConnectError(text),
+    ],
+    ids=["guard", "secret", "connect"],
+)
+def test_failure_descriptions_are_cut_only_after_redaction(make: Any) -> None:
+    settings = Settings(environ={"RUNNER_SECRET_S": STRADDLING})
+    for filler in range(MAX_DETAIL_CHARS - 40, MAX_DETAIL_CHARS + 2):
+        description = describe_failure(make(FILLER * filler + STRADDLING))
+        stored = stored_detail(settings, description)
+        assert stored is not None
+        # No character of the secret survives, also when it straddles the cut.
+        assert "Q" not in stored
+        assert "7" not in stored
+
+
+def test_a_large_text_is_redacted_within_a_bound() -> None:
+    # Five million overlapping matches; only what can reach the stored text is scanned.
+    settings = Settings(
+        environ={
+            "RUNNER_SECRET_A": "aaaaaaaa",
+            "RUNNER_SECRET_B": "aaaabbbb",
+            "RUNNER_SECRET_C": "abababab",
+        }
+    )
+    text = "a" * 5_000_000
+    started = time.perf_counter()
+    stored = stored_detail(settings, text)
+    elapsed = time.perf_counter() - started
+    assert stored == MARKER
+    assert elapsed < 0.25
+
+
+# --- secret binding: cleartext needs an entry with an explicit port ---------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "allowed"),
+    [
+        ("https://api.example.com/", True),
+        ("https://api.example.com:443/", True),
+        ("http://api.example.com:443/", False),  # "api.example.com" means https on 443 only
+        ("http://api.example.com/", False),
+        ("http://pinned.example.com:443/", True),  # "pinned.example.com:443" lists the port
+        ("https://pinned.example.com/", True),
+        ("http://plain.example.com/", True),
+        ("http://both.example.com:443/", True),  # listed bare and with the port
+        ("http://[2001:db8::2]:443/", False),
+        ("https://[2001:db8::2]/", True),
+        ("http://[2001:db8::3]:443/", True),
+    ],
+)
+def test_a_bare_host_entry_never_allows_cleartext_even_with_http_secrets_allowed(
+    url: str, allowed: bool
+) -> None:
+    settings = Settings(
+        allow_http_secrets=True,
+        environ={
+            "RUNNER_SECRET_A": "value-of-a",
+            "RUNNER_SECRET_A_HOSTS": (
+                "api.example.com, pinned.example.com:443, plain.example.com:80, "
+                "both.example.com, both.example.com:443, [2001:db8::2], [2001:db8::3]:443"
+            ),
+        },
+    )
+    origin = url_endpoint(url)
+    if allowed:
+        assert secret_value(settings, "RUNNER_SECRET_A", origin) == "value-of-a"
+        return
+    with pytest.raises(SecretError, match="RUNNER_SECRET_A") as info:
+        secret_value(settings, "RUNNER_SECRET_A", origin)
+    assert "value-of-a" not in str(info.value)
+    with pytest.raises(GuardError, match="RUNNER_SECRET_A"):
+        netguard.check_forwarding(["RUNNER_SECRET_A"], settings, origin)
+
+
+# --- secret binding: internationalized host names ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("entry", "url", "allowed"),
+    [
+        ("api.bücher.example", "https://api.bücher.example/", True),
+        ("api.bücher.example", "https://API.Bücher.example./", True),
+        ("api.bücher.example", "https://api.xn--bcher-kva.example/", True),
+        ("api.xn--bcher-kva.example", "https://api.bücher.example/", True),
+        ("API.BÜCHER.example", "https://api.bücher.example/", True),
+        ("bücher.example", "https://bücher.example/", True),
+        ("bücher.example", "https://xn--bcher-kva.example/", True),
+        ("xn--bcher-kva.example", "https://bücher.example/", True),
+        ("bücher.xn--bcher-kva.example", "https://bücher.bücher.example/", True),
+        ("api.bücher.example", "https://api.bucher.example/", False),
+        ("api.bücher.example", "https://api.bücher.example.other.example/", False),
+        ("api.bücher.example", "https://bücher.example/", False),
+        ("bücher.example", "https://bucher.example/", False),
+        ("api.bücher.example:8443", "https://api.bücher.example/", False),
+    ],
+)
+def test_internationalized_host_entries_compare_in_one_ascii_form(
+    entry: str, url: str, allowed: bool
+) -> None:
+    environ = {"RUNNER_SECRET_A": "value-of-a", "RUNNER_SECRET_A_HOSTS": entry}
+    settings = Settings.from_env(environ)
+    origin = url_endpoint(url)
+    if allowed:
+        assert secret_value(settings, "RUNNER_SECRET_A", origin) == "value-of-a"
+        netguard.check_forwarding(["RUNNER_SECRET_A"], settings, origin)
+    else:
+        with pytest.raises(SecretError, match="not bound to this host and port"):
+            secret_value(settings, "RUNNER_SECRET_A", origin)
+
+
+def test_an_entry_that_is_not_a_valid_international_name_stops_startup() -> None:
+    with pytest.raises(ConfigError, match="RUNNER_SECRET_A_HOSTS"):
+        Settings.from_env({"RUNNER_SECRET_A": "value-of-a", "RUNNER_SECRET_A_HOSTS": "☃.example"})
+
+
+def test_a_url_with_an_invalid_punycode_label_is_a_guard_error() -> None:
+    with pytest.raises(GuardError, match="invalid URL"):
+        url_endpoint("https://xn--a.example/")
+
+
+INVALID_PUNYCODE_HOSTS = [
+    "api.xn--a.example",
+    "xn--zz.example",
+    "api.XN--A.example",
+    "api.example.xn--zz",
+    "api.xn--bcher-kva.xn--a.example",
+]
+
+
+@pytest.mark.parametrize("host", INVALID_PUNYCODE_HOSTS)
+def test_an_entry_with_an_invalid_punycode_label_in_any_position_stops_startup(
+    host: str,
+) -> None:
+    for entry in (host, f"{host}:8443"):
+        with pytest.raises(ConfigError, match="RUNNER_SECRET_A_HOSTS") as info:
+            Settings.from_env({"RUNNER_SECRET_A": "value-of-a", "RUNNER_SECRET_A_HOSTS": entry})
+        assert "value-of-a" not in str(info.value)
+
+
+@pytest.mark.parametrize("host", INVALID_PUNYCODE_HOSTS)
+def test_a_url_with_an_invalid_punycode_label_in_any_position_is_a_guard_error(
+    host: str,
+) -> None:
+    with pytest.raises(GuardError, match="invalid URL"):
+        url_endpoint(f"https://{host}/")
+    with pytest.raises(GuardError, match="invalid URL"):
+        netguard.check_url_shape(f"http://{host}:8080/run", True)
+
+
+@pytest.mark.parametrize(
+    ("entry", "url"),
+    [
+        ("xn--bcher-kva.example", "https://xn--bcher-kva.example/"),
+        ("xn--bcher-kva.example", "https://bücher.example/"),
+        ("api.xn--bcher-kva.example", "https://api.bücher.example/"),
+        ("api.XN--BCHER-KVA.example", "https://api.xn--bcher-kva.example/"),
+        ("api.bücher.example", "https://api.xn--bcher-kva.example/"),
+        ("bücher.xn--bcher-kva.example", "https://xn--bcher-kva.bücher.example/"),
+    ],
+)
+def test_valid_punycode_labels_in_any_position_still_match(entry: str, url: str) -> None:
+    environ = {"RUNNER_SECRET_A": "value-of-a", "RUNNER_SECRET_A_HOSTS": entry}
+    settings = Settings.from_env(environ)
+    assert secret_value(settings, "RUNNER_SECRET_A", url_endpoint(url)) == "value-of-a"
+
+
+# --- the server API token must be a valid bearer token ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "token-0123456789,abcdef",
+        "token-0123456789;abcdef",
+        'token-0123456789"abcdef',
+        "token-0123456789=abcdef",
+        "=token-0123456789abcdef",
+        "token-0123456789 abcdef",
+    ],
+    ids=["comma", "semicolon", "quote", "inner-equals", "leading-equals", "space"],
+)
+def test_api_token_outside_the_bearer_token_grammar_is_refused_at_load(token: str) -> None:
+    with pytest.raises(ConfigError) as info:
+        Settings.from_env({"RUNNER_API_TOKEN": token})
+    message = str(info.value)
+    assert "RUNNER_API_TOKEN" in message
+    assert token not in message
+    assert "0123456789" not in message
+
+
+def test_api_token_in_bearer_token_form_still_loads() -> None:
+    for token in (
+        "dG9rZW4tdmFsdWUtMDEyMzQ1Ng==",
+        "dG9rZW4tdmFsdWUtMDEyMzQ1=",
+        "AZaz09-._~+/AZaz09-._~+/",
+    ):
+        assert Settings.from_env({"RUNNER_API_TOKEN": token}).api_token == token
+    # The minimum length still applies, and an empty value means unset.
+    with pytest.raises(ConfigError, match="at least 16 characters"):
+        Settings.from_env({"RUNNER_API_TOKEN": "short"})
+    assert Settings.from_env({"RUNNER_API_TOKEN": ""}).api_token is None

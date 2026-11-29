@@ -3,17 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import copy
 import threading
+import time
 import xml.etree.ElementTree as ET
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from servers import make_settings, runner, spec_for, stub, wait_status
 
 from reliability_runner import runner as runner_module
-from reliability_runner.models import Case, Outcome, RunSpec, RunStatus, TrialView
-from reliability_runner.runner import NO_ANSWER_ERROR, build_junit, stored_detail
+from reliability_runner.app import create_app
+from reliability_runner.config import Settings
+from reliability_runner.models import Case, Outcome, RunCreated, RunSpec, RunStatus, TrialView
+from reliability_runner.runner import (
+    NO_ANSWER_ERROR,
+    QueueFullError,
+    Reservation,
+    RunManager,
+    build_junit,
+    stored_detail,
+)
 from reliability_runner.store import INTERRUPTED_ERROR, RunRow, Store, utc_now
 from reliability_runner.stub_agent import is_error, succeeds
 
@@ -310,7 +323,7 @@ async def test_shutdown_leaves_running_run_for_recovery(tmp_path: Path) -> None:
     assert view["error"] == INTERRUPTED_ERROR
 
 
-# --- review finding 12: JUnit of a failed or cancelled run ------------------------------
+# --- JUnit of a failed or cancelled run -------------------------------------------------
 
 
 def _row_with(status: RunStatus, error: str | None) -> tuple[RunRow, list[TrialView]]:
@@ -368,7 +381,7 @@ def test_junit_of_completed_run_has_no_run_error() -> None:
     assert root.find("./testsuite[@name='(run)']") is None
 
 
-# --- review finding 15: a cancel accepted during finalisation -----------------------------
+# --- a cancel accepted during finalisation ------------------------------------------------
 
 
 async def test_cancel_during_final_scoring_ends_cancelled(
@@ -413,3 +426,265 @@ async def test_cancel_after_completion_is_409(tmp_path: Path) -> None:
             response = await client.post(f"/runs/{run_id}/cancel")
     assert view["status"] == "completed"
     assert response.status_code == 409
+
+
+# --- queue reservations ----------------------------------------------------------------
+
+
+@contextlib.asynccontextmanager
+async def _manager(settings: Settings) -> AsyncIterator[RunManager]:
+    """The RunManager of an app with its lifespan running (store, pool and client open)."""
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        manager: RunManager = app.state.manager
+        yield manager
+
+
+def _one_trial_spec(url: str) -> RunSpec:
+    one_case = [spec_for("x")["cases"][0]]
+    return RunSpec.model_validate(spec_for(url, cases=one_case, n=1, k=[1], parallelism=1))
+
+
+async def test_two_concurrent_submits_cannot_share_one_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_create_run = Store.create_run
+
+    async def yielding_create_run(self: Store, *args: Any) -> None:
+        # The store write yields to the event loop for a while, as a busy disk does.
+        await asyncio.sleep(0.05)
+        await real_create_run(self, *args)
+
+    monkeypatch.setattr(Store, "create_run", yielding_create_run)
+    # At most one run active and one waiting.
+    settings = make_settings(tmp_path, max_active_runs=1, max_queued_runs=1)
+    with stub(seed=2026, slow_rate=1.0, slow_s=1.0) as url:
+        spec = _one_trial_spec(url)
+        async with _manager(settings) as manager:
+            reservation = manager.reserve()
+            results = await asyncio.gather(
+                manager.submit(spec, reservation),
+                manager.submit(spec, reservation),
+                return_exceptions=True,
+            )
+            created = [item for item in results if isinstance(item, RunCreated)]
+            refused = [item for item in results if isinstance(item, RuntimeError)]
+            assert len(created) == 1, results
+            assert len(refused) == 1, results
+            assert "already used or released" in str(refused[0])
+            assert [run.id for run in await manager.list_runs(10)] == [created[0].id]
+            # The run is active (slow target) and took the one reserved slot: one
+            # waiting slot is left, and only one.
+            spare = manager.reserve()
+            with pytest.raises(QueueFullError):
+                manager.reserve()
+            spare.release()
+
+
+async def test_a_reservation_backs_one_submission_and_is_given_back_once(
+    tmp_path: Path,
+) -> None:
+    settings = make_settings(tmp_path, max_active_runs=1, max_queued_runs=1)
+    with stub(seed=2026, slow_rate=1.0, slow_s=1.0) as url:
+        spec = _one_trial_spec(url)
+        async with _manager(settings) as manager:
+            used = manager.reserve()
+            await manager.submit(spec, used)
+            with pytest.raises(RuntimeError, match="already used or released"):
+                await manager.submit(spec, used)
+            released = manager.reserve()
+            released.release()
+            with pytest.raises(RuntimeError, match="already used or released"):
+                await manager.submit(spec, released)
+            # Releasing again gives no slot back a second time.
+            used.release()
+            released.release()
+            assert not used.held
+            assert not released.held
+            assert len(await manager.list_runs(10)) == 1
+            # The active run (slow target) has the run slot: one waiting slot is
+            # left, and only one.
+            spare = manager.reserve()
+            with pytest.raises(QueueFullError):
+                manager.reserve()
+            spare.release()
+
+
+async def test_a_reservation_from_another_manager_is_refused(tmp_path: Path) -> None:
+    (tmp_path / "owner").mkdir()
+    (tmp_path / "other").mkdir()
+    with stub(seed=2026) as url:
+        spec = _one_trial_spec(url)
+        async with (
+            _manager(make_settings(tmp_path / "owner")) as owner,
+            _manager(make_settings(tmp_path / "other")) as other,
+        ):
+            reservation = owner.reserve()
+            with pytest.raises(RuntimeError, match="another RunManager"):
+                await other.submit(spec, reservation)
+            # Refused without being used: its own manager still holds the slot.
+            assert reservation.held
+            created = await owner.submit(spec, reservation)
+            assert [run.id for run in await owner.list_runs(10)] == [created.id]
+            assert await other.list_runs(10) == []
+
+
+def _assert_free_slots(manager: RunManager, count: int) -> None:
+    """Exactly ``count`` reservations can be taken now; they are given back afterwards."""
+    taken = [manager.reserve() for _ in range(count)]
+    try:
+        with pytest.raises(QueueFullError):
+            manager.reserve()
+    finally:
+        for reservation in taken:
+            reservation.release()
+
+
+@pytest.mark.parametrize("duplicate", [copy.copy, copy.deepcopy], ids=["copy", "deepcopy"])
+async def test_a_copied_reservation_can_neither_release_nor_use_the_slot(
+    tmp_path: Path, duplicate: Callable[[Reservation], Reservation]
+) -> None:
+    # One run slot and one waiting slot: two reservations at most.
+    settings = make_settings(tmp_path, max_active_runs=1, max_queued_runs=1)
+    spec = _one_trial_spec("http://127.0.0.1:9/agent")
+    async with _manager(settings) as manager:
+        original = manager.reserve()
+        twin = duplicate(original)
+        assert not twin.held
+        with pytest.raises(RuntimeError, match="already used or released"):
+            await manager.submit(spec, twin)
+        # Releasing the copy gives nothing back: the original still holds its slot.
+        twin.release()
+        assert original.held
+        _assert_free_slots(manager, 1)
+        # Releasing both handles gives the one slot back once, not twice.
+        original.release()
+        twin.release()
+        assert not original.held
+        _assert_free_slots(manager, 2)
+        assert await manager.list_runs(10) == []
+
+
+async def test_a_copy_cannot_back_a_second_run_after_the_original_was_used(
+    tmp_path: Path,
+) -> None:
+    settings = make_settings(tmp_path, max_active_runs=1, max_queued_runs=1)
+    with stub(seed=2026, slow_rate=1.0, slow_s=1.0) as url:
+        spec = _one_trial_spec(url)
+        async with _manager(settings) as manager:
+            original = manager.reserve()
+            twin = copy.copy(original)
+            created = await manager.submit(spec, original)
+            with pytest.raises(RuntimeError, match="already used or released"):
+                await manager.submit(spec, twin)
+            twin.release()
+            original.release()
+            assert [run.id for run in await manager.list_runs(10)] == [created.id]
+            # The run is active (slow target) and has the run slot: one waiting
+            # slot is left, and only one.
+            _assert_free_slots(manager, 1)
+
+
+class _LookAlike:
+    """Has the surface of a Reservation, but no manager issued it."""
+
+    held = True
+
+    def release(self) -> None:
+        pass
+
+    def _consume(self, manager: object) -> None:
+        pass
+
+
+async def test_a_reservation_the_manager_did_not_issue_holds_no_slot(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path, max_active_runs=1, max_queued_runs=1)
+    spec = _one_trial_spec("http://127.0.0.1:9/agent")
+    async with _manager(settings) as manager:
+        forged = Reservation(manager)
+        assert not forged.held
+        for fake in (forged, cast(Reservation, _LookAlike())):
+            with pytest.raises(RuntimeError, match="already used or released"):
+                await manager.submit(spec, fake)
+            fake.release()
+        _assert_free_slots(manager, 2)
+        assert await manager.list_runs(10) == []
+
+
+# --- admission rules apply to submissions, not to stored specs --------------------------
+
+# Accepted by 0.1.1 with n=1 (its closed-form bound met the tolerance); an all-pass
+# run with n=1 scores a lower bound below it, so admission now refuses it.
+EARLIER_RELEASE_MIN = 0.20654931437823754
+
+
+def _spec_past_admission(url: str) -> RunSpec:
+    """A RunSpec that the admission rule refuses, built without validation."""
+    gate = {"scope": "every_case", "thresholds": [{"metric": "pass_rate_lower", "min": 0.2}]}
+    one_case = [spec_for("x")["cases"][0]]
+    valid = RunSpec.model_validate(spec_for(url, cases=one_case, n=1, k=[1], gate=gate))
+    assert valid.gate is not None
+    threshold = valid.gate.thresholds[0].model_copy(update={"min": EARLIER_RELEASE_MIN})
+    return valid.model_copy(
+        update={"gate": valid.gate.model_copy(update={"thresholds": [threshold]})}
+    )
+
+
+async def test_submit_applies_the_admission_rule_to_a_spec_built_without_validation(
+    tmp_path: Path,
+) -> None:
+    settings = make_settings(tmp_path, max_active_runs=1, max_queued_runs=1)
+    spec = _spec_past_admission("http://127.0.0.1:9/agent")
+    async with _manager(settings) as manager:
+        reservation = manager.reserve()
+        with pytest.raises(ValueError, match=r"cannot pass with n=1 .*it needs n >= 2") as info:
+            await manager.submit(spec, reservation)
+        assert "stored as JSON" not in str(info.value)
+        with pytest.raises(ValueError, match=r"cannot pass with n=1 .*it needs n >= 2"):
+            await manager.submit(spec)
+        assert await manager.list_runs(10) == []
+        # The refused submissions hold no slot.
+        reservation.release()
+        _assert_free_slots(manager, 2)
+
+
+# --- trial details are redacted off the event loop ---------------------------------------
+
+
+async def test_a_trial_detail_is_redacted_off_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "abcdefgh-secret"
+    threads: list[int] = []
+    original = Settings.redact
+
+    def recording(self: Settings, *args: Any, **kwargs: Any) -> str:
+        threads.append(threading.get_ident())
+        return original(self, *args, **kwargs)
+
+    async def failing(*args: Any, **kwargs: Any) -> tuple[bool, str | None]:
+        # The checker's own reason, unredacted: only the store-time pass masks it.
+        return False, f"the answer quoted {secret}"
+
+    monkeypatch.setattr(Settings, "redact", recording)
+    monkeypatch.setattr(runner_module, "check", failing)
+    loop_thread = threading.get_ident()
+    settings = make_settings(tmp_path, environ={"RUNNER_SECRET_X": secret})
+    with stub(seed=2026) as url:
+        spec = _one_trial_spec(url)
+        async with _manager(settings) as manager:
+            run_id = (await manager.submit(spec)).id
+            deadline = time.monotonic() + 20
+            while True:
+                view = await manager.view(run_id)
+                assert view is not None
+                if view.status.value in TERMINAL or time.monotonic() > deadline:
+                    break
+                await asyncio.sleep(0.02)
+            recorded = list(threads)
+            trials = await manager.trials(run_id)
+    assert view.status is RunStatus.COMPLETED
+    assert trials is not None
+    assert [trial.detail for trial in trials] == ["the answer quoted [redacted]"]
+    assert recorded, "the trial detail was not redacted"
+    assert loop_thread not in recorded

@@ -63,10 +63,14 @@ OUTPUT_NOT_SENT_DETAIL = "checker request not sent: the output contains a config
 
 
 class CheckerError(Exception):
-    """The checker could not decide. ``detail`` is short and safe to store."""
+    """The checker could not decide. ``detail`` holds no answer, input or expected value.
+
+    It is not cut here: the runner redacts it, then cuts it to
+    MAX_DETAIL_CHARS (runner.stored_detail), so a secret value at the cut is
+    masked whole.
+    """
 
     def __init__(self, detail: str) -> None:
-        detail = detail[:MAX_DETAIL_CHARS]
         super().__init__(detail)
         self.detail = detail
 
@@ -209,9 +213,17 @@ async def _check_http(
         raise CheckerError('checker "reason" must be a string')
     passed: bool = answer["pass"]
     if reason:
-        # The judge's own words; secrets are masked in case it quotes one.
-        return passed, settings.redact(reason)[:MAX_DETAIL_CHARS]
+        # The judge's own words; secrets are masked in case it quotes one,
+        # before the cut. Only the first characters of the reason can reach
+        # the detail, so the work is bounded however long the reason is. It
+        # runs once, in a thread, so matching never holds the event loop.
+        return passed, await _redact_off_loop(settings, reason)
     return passed, None if passed else "checker returned pass=false"
+
+
+async def _redact_off_loop(settings: Settings, text: str) -> str:
+    """``settings.redact(text, MAX_DETAIL_CHARS)`` in a worker thread."""
+    return await asyncio.to_thread(settings.redact, text, MAX_DETAIL_CHARS)
 
 
 # --- evaluation in the pool ---------------------------------------------------------------
@@ -304,7 +316,8 @@ async def check(
     )
     if reason is None:
         return True, None
-    return False, str(reason)[:MAX_DETAIL_CHARS]
+    # The schema path in the reason can name a schema key.
+    return False, await _redact_off_loop(settings, str(reason))
 
 
 async def _submit_task(pool: EvalPool, task: str, payload: dict[str, Any], what: str) -> None:

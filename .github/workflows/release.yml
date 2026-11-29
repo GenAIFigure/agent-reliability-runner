@@ -1,0 +1,97 @@
+name: release
+
+# Runs when a version tag such as v0.1.2 is pushed. The build job checks that the tag
+# equals __version__, runs the lock check, the linters and the tests, and builds the
+# sdist and the wheel. The publish job attaches both to the GitHub release of the tag;
+# when that release does not exist yet, it creates it with docs/releases/<version>.md
+# as notes. Only the publish job can write to the repository.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          # Same uv as the Docker build image.
+          version: "0.13.0"
+          python-version: "3.12"
+      - name: Tag equals the package version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/reliability_runner/__init__.py)"
+          echo "tag ${TAG}, package version ${version}"
+          test -n "${version}" && test "v${version}" = "${TAG}"
+      # uv.lock must match pyproject.toml; --frozen alone would not notice.
+      - run: uv lock --check
+      - run: uv sync --frozen
+      - run: uv run --frozen ruff check .
+      - run: uv run --frozen ruff format --check .
+      - run: uv run --frozen mypy src
+      - run: uv run --frozen pytest -q
+      # The backend is the one pinned in [build-system], with its dependencies at the
+      # versions in [tool.uv] build-constraint-dependencies.
+      # Timestamps from the tagged commit, so a rerun builds the same bytes and the
+      # publish job can tell an identical asset from a different one.
+      - run: SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" uv build --out-dir dist
+      - run: ls -l dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - name: Attach the sdist and the wheel to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          notes="docs/releases/${TAG#v}.md"
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
+            # A rerun never replaces an asset: an identical one is kept, a different
+            # one fails the job, a missing one is added.
+            attached="$(mktemp -d)"
+            for file in dist/*; do
+              name="$(basename "${file}")"
+              if gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --pattern "${name}" --dir "${attached}" > /dev/null 2>&1; then
+                if cmp -s "${file}" "${attached}/${name}"; then
+                  echo "${name} is already attached with the same content"
+                else
+                  echo "${name} is already attached with different content; not replacing it"
+                  exit 1
+                fi
+              else
+                gh release upload "${TAG}" "${file}" --repo "${GITHUB_REPOSITORY}"
+              fi
+            done
+          else
+            test -f "${notes}" || { echo "no release notes at ${notes}"; exit 1; }
+            gh release create "${TAG}" dist/* --repo "${GITHUB_REPOSITORY}" --verify-tag \
+              --title "${TAG}" --notes-file "${notes}"
+          fi

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import pytest
+from servers import make_settings
 
+from reliability_runner.config import Settings
 from reliability_runner.junit import GATE_SUITE, RUN_SUITE, to_junit_xml
 from reliability_runner.matrix import parse_row
 from reliability_runner.metrics import score_outcomes, wilson_interval
@@ -319,7 +322,7 @@ def test_invalid_xml_characters_are_replaced_and_details_cut() -> None:
     assert len(error.attrib["message"]) == MAX_DETAIL_CHARS
 
 
-# --- run status (review finding 12) -----------------------------------------------------
+# --- run status -------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("layout", ["cases", "trials"])
@@ -367,3 +370,117 @@ def test_completed_run_or_matrix_has_no_run_suite() -> None:
         root = _parse(to_junit_xml("run", _score(None), TRIALS, run_status=status))
         assert root.find(f"testsuite[@name='{RUN_SUITE}']") is None
         assert root.attrib["errors"] == "0"
+
+
+# --- masking around XML cleaning -----------------------------------------------------
+
+# U+000B is not allowed in XML 1.0 and is written as "?". One configured value
+# holds it, the other is what the cleaning writes.
+SPLIT = "orchid\x0bmaple"
+SPLIT_SECRETS = {"in the given text": "orchid\x0bmaple", "in the cleaned text": "orchid?maple"}
+
+
+def _written(settings: Settings, given: str, written: str) -> str:
+    # Imported here, so the rest of this module does not depend on the helper.
+    from reliability_runner.runner import written_detail
+
+    return written_detail(settings, given, written)
+
+
+def _masked_messages(data: bytes) -> dict[str, str]:
+    messages: dict[str, str] = {}
+    for suite in _parse(data).iter("testsuite"):
+        for testcase in suite.iter("testcase"):
+            for element in testcase:
+                if element.tag in ("failure", "error"):
+                    messages[f"{suite.attrib['name']}/{testcase.attrib['name']}"] = element.attrib[
+                        "message"
+                    ]
+    return messages
+
+
+def test_redact_gets_the_given_and_the_cleaned_text() -> None:
+    seen: list[tuple[str, ...]] = []
+
+    def redact(*texts: str) -> str:
+        seen.append(texts)
+        return "masked"
+
+    trials = {"a": _views("a", [(F, f"saw {SPLIT}", None)])}
+    score = score_outcomes({"a": [F]}, [1], ErrorPolicy.FAIL, None)
+    data = to_junit_xml(
+        "r",
+        score,
+        trials,
+        layout="trials",
+        run_status=RunStatus.FAILED,
+        run_error=SPLIT,
+        redact=redact,
+    )
+    assert seen == [
+        (f"saw {SPLIT}", "saw orchid?maple"),
+        (f"run failed: {SPLIT}", "run failed: orchid?maple"),
+    ]
+    assert _masked_messages(data) == {"a/trial-0": "masked", "(run)/status": "masked"}
+
+
+@pytest.mark.parametrize("layout", ["cases", "trials"])
+@pytest.mark.parametrize("secret", SPLIT_SECRETS.values(), ids=SPLIT_SECRETS.keys())
+def test_a_value_on_either_side_of_xml_cleaning_is_masked(
+    tmp_path: Path, layout: str, secret: str
+) -> None:
+    settings = make_settings(tmp_path, environ={"RUNNER_SECRET_X": secret})
+    trials = {"a": _views("a", [(F, f"saw {SPLIT} here", None), (T, SPLIT, None)])}
+    score = score_outcomes({"a": [F, T]}, [1], ErrorPolicy.FAIL, None)
+    data = to_junit_xml(
+        "r",
+        score,
+        trials,
+        layout=layout,  # type: ignore[arg-type]
+        run_status=RunStatus.CANCELLED,
+        run_error=f"stopped at {SPLIT}",
+        redact=lambda g, w: _written(settings, g, w),
+    )
+    expected = {"(run)/status": "run cancelled: stopped at [redacted]"}
+    if layout == "trials":
+        expected["a/trial-0"] = "saw [redacted] here"
+        expected["a/trial-1"] = "[redacted]"
+    assert _masked_messages(data) == expected
+    text = data.decode()
+    assert "orchid" not in text and "maple" not in text
+
+
+@pytest.mark.parametrize("secret", SPLIT_SECRETS.values(), ids=SPLIT_SECRETS.keys())
+def test_a_value_split_by_xml_cleaning_is_masked_before_the_cut(
+    tmp_path: Path, secret: str
+) -> None:
+    settings = make_settings(tmp_path, environ={"RUNNER_SECRET_X": secret})
+    lead = "x" * (MAX_DETAIL_CHARS - 5)
+    trials = {"a": _views("a", [(E, f"{lead} {SPLIT}", None)])}
+    score = score_outcomes({"a": [E]}, [1], ErrorPolicy.FAIL, None)
+    data = to_junit_xml(
+        "r", score, trials, layout="trials", redact=lambda g, w: _written(settings, g, w)
+    )
+    assert _masked_messages(data) == {"a/trial-0": f"{lead} [redacted]"[:MAX_DETAIL_CHARS]}
+    assert "orc" not in data.decode()
+
+
+def test_values_that_overlap_across_xml_cleaning_are_both_masked(tmp_path: Path) -> None:
+    # "maple\x0bfern" occurs only as given, "oak?maple" only as cleaned.
+    environ = {"RUNNER_SECRET_A": "maple\x0bfern", "RUNNER_SECRET_B": "oak?maple"}
+    settings = make_settings(tmp_path, environ=environ)
+    given = "saw oak\x0bmaple\x0bfern here"
+    assert _written(settings, given, given.replace("\x0b", "?")) == "saw [redacted] here"
+    trials = {"a": _views("a", [(F, given, None)])}
+    score = score_outcomes({"a": [F]}, [1], ErrorPolicy.FAIL, None)
+    data = to_junit_xml(
+        "r", score, trials, layout="trials", redact=lambda g, w: _written(settings, g, w)
+    )
+    assert _masked_messages(data) == {"a/trial-0": "saw [redacted] here"}
+
+
+def test_written_detail_without_cleaning_matches_the_stored_masking(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path, environ={"RUNNER_SECRET_X": "maple"})
+    text = "a maple and " + "y" * 300
+    assert _written(settings, text, text) == settings.redact(text, limit=MAX_DETAIL_CHARS)
+    assert _written(make_settings(tmp_path), SPLIT, "orchid?maple") == "orchid?maple"

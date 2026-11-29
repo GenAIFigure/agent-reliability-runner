@@ -24,7 +24,6 @@ from reliability_runner.config import Settings
 from reliability_runner.evalpool import EvalError, EvalPool, EvalTimeout
 from reliability_runner.jsonpath import TooManyMatches, is_root
 from reliability_runner.models import (
-    MAX_DETAIL_CHARS,
     Case,
     CommandTarget,
     HttpTarget,
@@ -62,7 +61,9 @@ _RETRY_AFTER_MAX_CHARS = 64
 class TrialFailure(Exception):
     """The trial could not produce an answer.
 
-    ``outcome`` is ERRORED or TIMED_OUT. ``detail`` is short and safe to store.
+    ``outcome`` is ERRORED or TIMED_OUT. ``detail`` holds no secret value,
+    body, program output or case input; the runner redacts it anyway and
+    cuts it to its stored length.
     """
 
     def __init__(self, outcome: Outcome, detail: str) -> None:
@@ -78,7 +79,9 @@ class _OutputTooLarge(Exception):
 
 
 def _errored(detail: str) -> TrialFailure:
-    return TrialFailure(Outcome.ERRORED, detail[:MAX_DETAIL_CHARS])
+    # Not cut here: the runner redacts the detail, then cuts it
+    # (runner.stored_detail), so a secret value at the cut is masked whole.
+    return TrialFailure(Outcome.ERRORED, detail)
 
 
 # --- submit-time validation -------------------------------------------------------

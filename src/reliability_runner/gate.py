@@ -14,6 +14,8 @@ from reliability_runner.models import (
     Threshold,
     ThresholdResult,
     best_lower_bound,
+    format_bound,
+    meets_minimum,
 )
 
 __all__ = ["EXCLUDED_METRIC", "TOLERANCE", "evaluate_gate", "threshold_ok"]
@@ -28,7 +30,7 @@ EXCLUDED_METRIC = "excluded_trials"
 
 def threshold_ok(value: float | None, minimum: float) -> bool:
     """True when value is at least minimum (within TOLERANCE); None never passes."""
-    return value is not None and value >= minimum - TOLERANCE
+    return value is not None and meets_minimum(value, minimum)
 
 
 def _result(
@@ -94,10 +96,11 @@ def _case_check(threshold: Threshold, case: CaseMetrics) -> ThresholdResult:
         return _result(threshold, case.case_id, None, False, missing)
     reason: str | None = None
     if threshold.metric == "pass_rate_lower":
-        # Even with every trial passed, the Wilson lower bound is n / (n + z^2).
+        # Even with every trial passed, the Wilson lower bound is n / (n + z^2),
+        # taken from the same scoring path as the value checked here.
         best = best_lower_bound(n)
         if not threshold_ok(best, threshold.min):
-            reason = f"best reachable lower bound with n={n} is {best:.3f}"
+            reason = f"best reachable lower bound with n={n} is {format_bound(best, threshold.min)}"
     return _result(threshold, case.case_id, value, threshold_ok(value, threshold.min), reason)
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 import re
 from typing import Any
 
@@ -11,7 +13,20 @@ from pydantic import ValidationError
 from reliability_runner.gate import EXCLUDED_METRIC, evaluate_gate, threshold_ok
 from reliability_runner.matrix import parse_row
 from reliability_runner.metrics import Z95, score_outcomes, wilson_interval
-from reliability_runner.models import ErrorPolicy, Gate, RunSpec, ScoreResult
+from reliability_runner.models import (
+    GATE_TOLERANCE,
+    MAX_N,
+    ErrorPolicy,
+    Gate,
+    Outcome,
+    RunSpec,
+    RunStatus,
+    ScoreResult,
+    TrialView,
+    trials_needed_for_lower_bound,
+)
+from reliability_runner.runner import build_junit, build_view
+from reliability_runner.store import RunRow
 
 V1 = {
     "check_order_status": "PPPPP",
@@ -215,7 +230,7 @@ def test_advisor_reproduction_all_but_one_excluded_now_fails() -> None:
     assert all(c.k is None for c in excluded)
 
 
-def test_reviewer_reproduction_broken_case_now_fails() -> None:
+def test_case_with_only_errored_trials_fails_the_gate_when_errors_are_excluded() -> None:
     matrix = {"good": "PPPPPPPPPP", "broken": "EEEEEEEEEE"}
     gate: dict[str, Any] = {"thresholds": [{"metric": "pass_hat_k", "k": 3, "min": 0.9}]}
     score = _score(matrix, gate, k=[3], policy=ErrorPolicy.EXCLUDE)
@@ -338,7 +353,7 @@ def test_ok_checks_have_no_reason() -> None:
     assert score.gate.checks[0].reason is None
 
 
-# --- review finding 14: pass_rate_lower reachability in the run spec -------------------
+# --- pass_rate_lower reachability in the run spec --------------------------------------
 
 
 def _lower_spec(n: int, minimum: float) -> dict[str, Any]:
@@ -372,13 +387,218 @@ def test_pass_rate_lower_boundary_agrees_with_the_gate(n: int) -> None:
     assert score.gate is not None and score.gate.result == "pass"
     # Just above it is refused, and the n it names is accepted.
     above = best + 1e-9
+    if n == MAX_N:
+        # No supported n reaches it, and the message says so instead of naming one.
+        with pytest.raises(ValidationError, match=rf"no n up to {MAX_N} reaches it"):
+            RunSpec.model_validate(_lower_spec(n, above))
+        return
     with pytest.raises(ValidationError, match=r"it needs n >= (\d+)") as info:
         RunSpec.model_validate(_lower_spec(n, above))
     match = re.search(r"it needs n >= (\d+)", str(info.value))
     assert match is not None
     need = int(match.group(1))
     assert need == n + 1
-    if need <= 200:
-        RunSpec.model_validate(_lower_spec(need, above))
-        with pytest.raises(ValidationError):
-            RunSpec.model_validate(_lower_spec(need - 1, above))
+    RunSpec.model_validate(_lower_spec(need, above))
+    with pytest.raises(ValidationError):
+        RunSpec.model_validate(_lower_spec(need - 1, above))
+
+
+# --- pass_rate_lower: the trial search and the gate use one bound --------------------------
+
+
+def _all_pass_lower(n: int) -> float:
+    bounds = wilson_interval(n, n)
+    assert bounds is not None
+    return bounds[0]
+
+
+def _all_pass_meets_gate(n: int, minimum: float) -> bool:
+    gate = {"scope": "every_case", "thresholds": [{"metric": "pass_rate_lower", "min": minimum}]}
+    score = _score({"a": "P" * n}, gate, k=[1])
+    assert score.gate is not None
+    return score.gate.result == "pass"
+
+
+def _spec_accepted(n: int, minimum: float) -> bool:
+    try:
+        RunSpec.model_validate(_lower_spec(n, minimum))
+    except ValidationError:
+        return False
+    return True
+
+
+# A minimum whose closed-form bound n / (n + z^2) met the tolerance at n=1 while
+# the scored Wilson bound of one passing trial did not.
+ONE_TRIAL_BOUNDARY_MIN = 0.20654931437823754
+
+# Minima just below 1. The trial search used to start from an estimate without
+# the tolerance and step down one trial at a time, which took minutes or more
+# for the minima in the middle of this list.
+NEAR_ONE_MINIMA = [
+    1 - 1e-6,
+    1 - 1e-9,
+    1 - 1e-10,
+    1 - 2**-39,
+    1 - 1.5e-12,
+    math.nextafter(1 - 1e-12, 0.0),
+    1 - 1e-12,
+    1 - 2**-40,
+    1 - 2**-52,
+    1.0,
+]
+
+_TRIAL_SEARCH_TIMING = """
+import json, sys, time
+from pydantic import ValidationError
+from reliability_runner.models import RunSpec, trials_needed_for_lower_bound
+
+out = {}
+for text in sys.argv[2:]:
+    minimum = float(text)
+    start = time.perf_counter()
+    trials_needed_for_lower_bound(minimum)
+    search = time.perf_counter() - start
+    spec = json.loads(sys.argv[1])
+    spec["gate"]["thresholds"][0]["min"] = minimum
+    start = time.perf_counter()
+    try:
+        RunSpec.model_validate(spec)
+    except ValidationError:
+        pass
+    validate = time.perf_counter() - start
+    out[text] = [search, validate]
+print(json.dumps(out))
+"""
+
+
+def test_trial_search_for_minima_near_1_finishes_quickly() -> None:
+    # Runs in a child process with a wall-clock cap, so a search that stalls is
+    # killed instead of hanging the suite.
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import reliability_runner
+
+    package_root = str(Path(reliability_runner.__file__).resolve().parents[1])
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
+    spec = json.dumps(_lower_spec(200, 0.5))
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", _TRIAL_SEARCH_TIMING, spec, *map(repr, NEAR_ONE_MINIMA)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+            check=True,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("the pass_rate_lower trial search was still running after 30 s")
+    timings = json.loads(done.stdout)
+    slow = {text: t for text, t in timings.items() if max(t) >= 0.05}
+    assert not slow, f"trial search or spec validation took 50 ms or more: {slow}"
+
+
+@pytest.mark.parametrize("minimum", [0.5, 0.9, 0.97, 0.98, 0.99, 0.995])
+def test_trial_search_names_a_supported_count_that_the_gate_accepts(minimum: float) -> None:
+    need = trials_needed_for_lower_bound(minimum)
+    if need is None:
+        assert not _all_pass_meets_gate(MAX_N, minimum)
+        return
+    assert 1 <= need <= MAX_N
+    assert _all_pass_meets_gate(need, minimum)
+    if need > 1:
+        assert not _all_pass_meets_gate(need - 1, minimum)
+
+
+def test_trial_search_does_not_go_past_the_maximum_n() -> None:
+    above_max = _all_pass_lower(MAX_N) + 1e-9
+    assert trials_needed_for_lower_bound(above_max) is None
+    with pytest.raises(ValidationError, match=rf"no n up to {MAX_N} reaches it"):
+        RunSpec.model_validate(_lower_spec(MAX_N, above_max))
+    # With a smaller n, the message also gives the best bound the maximum n reaches.
+    with pytest.raises(ValidationError, match=rf"no n up to {MAX_N} reaches it") as info:
+        RunSpec.model_validate(_lower_spec(10, above_max))
+    assert f"n={MAX_N} gives at most 0.981" in str(info.value)
+
+
+def test_pass_rate_lower_validation_matches_the_gate_for_every_supported_n() -> None:
+    # Validation accepts a pass_rate_lower minimum exactly when an all-pass run
+    # with the spec's n passes that gate through the real scoring path.
+    mismatches = []
+    for n in range(1, MAX_N + 1):
+        low = _all_pass_lower(n)
+        edge = low + GATE_TOLERANCE
+        minima = [
+            low,
+            math.nextafter(low, 0.0),
+            math.nextafter(low, 1.0),
+            edge,
+            math.nextafter(edge, 0.0),
+            math.nextafter(edge, 1.0),
+            ONE_TRIAL_BOUNDARY_MIN,
+        ]
+        for minimum in minima:
+            accepted = _spec_accepted(n, minimum)
+            passes = _all_pass_meets_gate(n, minimum)
+            if accepted != passes:
+                mismatches.append((n, minimum, accepted, passes))
+    assert not mismatches, mismatches[:10]
+
+
+def test_one_trial_boundary_minimum_is_refused_with_the_count_that_passes() -> None:
+    assert not _all_pass_meets_gate(1, ONE_TRIAL_BOUNDARY_MIN)
+    with pytest.raises(ValidationError, match=r"it needs n >= 2\b") as info:
+        RunSpec.model_validate(_lower_spec(1, ONE_TRIAL_BOUNDARY_MIN))
+    # The best bound is printed with enough digits to show it is below the minimum.
+    assert repr(_all_pass_lower(1)) in str(info.value)
+    assert _spec_accepted(2, ONE_TRIAL_BOUNDARY_MIN)
+    assert _all_pass_meets_gate(2, ONE_TRIAL_BOUNDARY_MIN)
+
+
+def _closed_form_rule_admits(n: int, minimum: float) -> bool:
+    """The pass_rate_lower admission rule of 0.1.1: the closed form n / (n + z^2)."""
+    if minimum >= 1 - GATE_TOLERANCE:
+        return False
+    return n / (n + Z95 * Z95) >= minimum - GATE_TOLERANCE
+
+
+def test_every_minimum_the_earlier_rule_admitted_is_read_back_from_a_stored_run() -> None:
+    # Runs stored by 0.1.1 keep their view and JUnit report after an upgrade,
+    # also where the current admission rule refuses their minimum.
+    unreadable = []
+    refused_now = []
+    for n in range(1, MAX_N + 1):
+        closed = n / (n + Z95 * Z95)
+        edge = closed + GATE_TOLERANCE
+        minima = [closed, edge, math.nextafter(edge, 0.0), math.nextafter(edge, 1.0)]
+        for minimum in (value for value in minima if _closed_form_rule_admits(n, value)):
+            if not _spec_accepted(n, minimum):
+                refused_now.append((n, minimum))
+            row = RunRow(
+                id="r1",
+                name="earlier",
+                spec_json=json.dumps(_lower_spec(n, minimum)),
+                status=RunStatus.COMPLETED,
+                created_at="2026-11-01T00:00:00.000Z",
+                updated_at="2026-11-01T00:00:00.000Z",
+                error=None,
+                trials_total=n,
+            )
+            trials = [
+                TrialView(case_id="a", trial=t, outcome=Outcome.PASSED, detail=None, duration_ms=1)
+                for t in range(n)
+            ]
+            try:
+                view = build_view(row, trials)
+                build_junit(row, trials, "trials")
+            except ValidationError:
+                unreadable.append((n, minimum))
+                continue
+            assert view.score is not None
+    assert not unreadable, unreadable[:10]
+    # The sweep covers minima that admission refuses now, the n=1 boundary among them.
+    assert (1, ONE_TRIAL_BOUNDARY_MIN) in refused_now

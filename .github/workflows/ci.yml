@@ -1,7 +1,9 @@
 name: ci
 
 on:
+  # Every branch push and pull request; a version tag runs release.yml instead.
   push:
+    branches: ["**"]
   pull_request:
 
 permissions:
@@ -57,3 +59,92 @@ jobs:
       - name: Stop
         if: always()
         run: docker compose down
+
+  # Runs examples/github-actions.yml as written: the steps below are an exact copy of
+  # its steps, which tests/test_repo_files.py checks. Change both together.
+  example-workflow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          # Same uv as the Docker build image.
+          version: "0.13.0"
+          python-version: "3.12"
+      - run: uv sync --frozen --no-dev
+
+      - name: Start the agent
+        run: nohup uv run --no-dev reliability-runner stub-agent --port 8081 > stub.log 2>&1 &
+
+      - name: Wait for the agent
+        # Fails the step when the agent is not up after 30 attempts.
+        run: curl --retry 30 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8081/health
+
+      - name: Run and gate
+        env:
+          # The agent listens on localhost in this job.
+          RUNNER_ALLOW_PRIVATE_NETWORKS: "true"
+        run: >
+          uv run --no-dev reliability-runner run examples/local.json
+          --junit reliability-junit.xml
+
+      - name: Agent log on failure
+        if: failure()
+        run: cat stub.log
+
+      - name: Upload the JUnit report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: reliability-junit
+          path: reliability-junit.xml
+          if-no-files-found: warn
+
+  # Audits exactly the locked versions (every dependency group, with hashes) against
+  # the PyPI advisory database. pip-audit is pinned; --disable-pip reads the hashed
+  # requirements without resolving them again.
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          # Same uv as the Docker build image.
+          version: "0.13.0"
+          python-version: "3.12"
+      - name: Export the locked dependencies
+        run: >-
+          uv export --locked --all-groups --no-emit-project
+          --format requirements.txt --output-file "$RUNNER_TEMP/requirements.txt"
+      - name: pip-audit
+        run: >-
+          uvx --from pip-audit==2.10.1 pip-audit --strict --disable-pip --require-hashes
+          --requirement "$RUNNER_TEMP/requirements.txt"
+
+  # Builds the image and fails on fixable high and critical findings in its OS and
+  # Python packages. trivy-action v0.36.0 (which installs setup-trivy v0.2.6) and
+  # Trivy v0.76.2 are outside every published advisory of those repositories,
+  # including the March 2026 supply chain compromise (checked 2026-11-29).
+  image-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: docker build --tag agent-reliability-runner:scan .
+      - name: Scan the image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.76.2
+          image-ref: agent-reliability-runner:scan
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
