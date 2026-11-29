@@ -32,7 +32,12 @@ jobs:
       - run: uv sync --frozen --no-dev
 
       - name: Start the agent
-        run: nohup uv run --no-dev reliability-runner stub-agent --port 8081 > stub.log 2>&1 &
+        # From the synced environment, not through `uv run`: a uv process left
+        # running holds the uv cache lock, and setup-uv's cache prune at the end
+        # of the job then waits for it until it times out. Stopped below.
+        run: |
+          nohup .venv/bin/reliability-runner stub-agent --port 8081 > stub.log 2>&1 &
+          echo "STUB_PID=$!" >> "$GITHUB_ENV"
 
       - name: Wait for the agent
         # Fails the step when the agent is not up after 30 attempts.
@@ -49,6 +54,10 @@ jobs:
       - name: Agent log on failure
         if: failure()
         run: cat stub.log
+
+      - name: Stop the agent
+        if: always()
+        run: if [ -n "${STUB_PID:-}" ]; then kill "${STUB_PID}" || true; fi
 
       - name: Upload the JUnit report
         if: always()

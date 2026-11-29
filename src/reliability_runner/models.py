@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import math
 from enum import StrEnum
-from statistics import NormalDist
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -31,8 +30,13 @@ MAX_PARALLELISM = 64
 MAX_TIMEOUT_S = 600.0
 # Largest k accepted by POST /score, where n comes from an imported matrix.
 MAX_SCORE_K = 1000
-# Two-sided 95% quantile of the standard normal distribution, 1.959963984540054.
-Z95 = NormalDist().inv_cdf(0.975)
+# Two-sided 95% quantile of the standard normal distribution, 1.9599639845400542355...
+# This literal is its correctly rounded double. It is fixed, not computed with
+# NormalDist().inv_cdf(0.975), because that result comes from the platform's math
+# library and differs by one unit in the last place (1.9599639845400534 on macOS,
+# 1.9599639845400536 with glibc). Everything after it uses +, -, *, / and sqrt only,
+# which are correctly rounded, so intervals and gate boundaries match on every platform.
+Z95 = 1.9599639845400543
 # Absorbs float rounding at a gate boundary, so 4/10 = 0.4 meets min 0.4. The
 # gate (gate.py) and the run spec reachability check below use the same value.
 GATE_TOLERANCE = 1e-12

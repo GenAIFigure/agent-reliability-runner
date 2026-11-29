@@ -844,7 +844,8 @@ async def test_checker_outside_the_secret_origins_is_422(tmp_path: Path) -> None
 # Accepted by 0.1.1 with n=1 (its closed-form bound met the tolerance); an all-pass
 # run with n=1 scores a lower bound below it, so admission now refuses it.
 EARLIER_RELEASE_MIN = 0.20654931437823754
-UNREACHABLE_AT_N1 = "cannot pass with n=1 (best 0.2065493143772375); it needs n >= 2"
+# The best bound at n=1 is the same on every platform (Z95 is a literal).
+UNREACHABLE_AT_N1 = "cannot pass with n=1 (best 0.20654931437723745); it needs n >= 2"
 
 
 def _one_case_spec(url: str, **overrides: Any) -> dict[str, Any]:

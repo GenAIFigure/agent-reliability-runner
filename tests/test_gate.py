@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import re
@@ -428,8 +429,16 @@ def _spec_accepted(n: int, minimum: float) -> bool:
 
 
 # A minimum whose closed-form bound n / (n + z^2) met the tolerance at n=1 while
-# the scored Wilson bound of one passing trial did not.
+# the scored Wilson bound of one passing trial did not (reported against 0.1.1).
 ONE_TRIAL_BOUNDARY_MIN = 0.20654931437823754
+
+# With the fixed Z95, one passing trial scores this lower bound on every platform,
+# and this is the largest minimum it meets within GATE_TOLERANCE.
+ONE_TRIAL_BOUND = 0.20654931437723745
+ONE_TRIAL_LARGEST_MIN = 0.20654931437823745
+
+# NormalDist().inv_cdf(0.975), which 0.1.1 used for z: macOS and glibc results.
+EARLIER_Z_VALUES = (1.9599639845400534, 1.9599639845400536)
 
 # Minima just below 1. The trial search used to start from an estimate without
 # the tolerance and step down one trial at a time, which took minutes or more
@@ -559,23 +568,35 @@ def test_one_trial_boundary_minimum_is_refused_with_the_count_that_passes() -> N
     assert _all_pass_meets_gate(2, ONE_TRIAL_BOUNDARY_MIN)
 
 
-def _closed_form_rule_admits(n: int, minimum: float) -> bool:
+def test_one_trial_boundary_is_the_same_on_every_platform() -> None:
+    assert _all_pass_lower(1) == ONE_TRIAL_BOUND
+    assert math.nextafter(ONE_TRIAL_LARGEST_MIN, 1.0) == 0.20654931437823748
+    assert _spec_accepted(1, ONE_TRIAL_LARGEST_MIN)
+    assert _all_pass_meets_gate(1, ONE_TRIAL_LARGEST_MIN)
+    assert not _spec_accepted(1, math.nextafter(ONE_TRIAL_LARGEST_MIN, 1.0))
+    assert not _all_pass_meets_gate(1, math.nextafter(ONE_TRIAL_LARGEST_MIN, 1.0))
+    # The minimum from the report lies above the boundary on every platform.
+    assert ONE_TRIAL_BOUNDARY_MIN > ONE_TRIAL_LARGEST_MIN
+
+
+def _closed_form_rule_admits(n: int, minimum: float, z: float) -> bool:
     """The pass_rate_lower admission rule of 0.1.1: the closed form n / (n + z^2)."""
     if minimum >= 1 - GATE_TOLERANCE:
         return False
-    return n / (n + Z95 * Z95) >= minimum - GATE_TOLERANCE
+    return n / (n + z * z) >= minimum - GATE_TOLERANCE
 
 
 def test_every_minimum_the_earlier_rule_admitted_is_read_back_from_a_stored_run() -> None:
     # Runs stored by 0.1.1 keep their view and JUnit report after an upgrade,
-    # also where the current admission rule refuses their minimum.
+    # also where the current admission rule refuses their minimum. 0.1.1 took z
+    # from the platform's math library, so both of its values are swept.
     unreadable = []
     refused_now = []
-    for n in range(1, MAX_N + 1):
-        closed = n / (n + Z95 * Z95)
+    for z, n in itertools.product(EARLIER_Z_VALUES, range(1, MAX_N + 1)):
+        closed = n / (n + z * z)
         edge = closed + GATE_TOLERANCE
         minima = [closed, edge, math.nextafter(edge, 0.0), math.nextafter(edge, 1.0)]
-        for minimum in (value for value in minima if _closed_form_rule_admits(n, value)):
+        for minimum in (value for value in minima if _closed_form_rule_admits(n, value, z)):
             if not _spec_accepted(n, minimum):
                 refused_now.append((n, minimum))
             row = RunRow(

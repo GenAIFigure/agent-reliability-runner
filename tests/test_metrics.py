@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import math
 import random
+from decimal import Decimal, localcontext
 from fractions import Fraction
 
 import pytest
@@ -151,8 +152,47 @@ def _wilson(c: int, n: int) -> tuple[float, float]:
     return interval
 
 
-def test_z95() -> None:
-    assert abs(Z95 - 1.959963984540054) < 1e-15
+def _normal_quantile_975(digits: int = 50) -> Decimal:
+    """The 0.975 standard normal quantile, by Newton's method on a Decimal erf series."""
+    with localcontext() as ctx:
+        ctx.prec = digits + 10
+
+        def atan_inverse(x: int) -> Decimal:
+            total, term, k, sign = Decimal(0), Decimal(1) / x, 1, 1
+            while term / k > Decimal(10) ** -(digits + 8):
+                total += sign * term / k
+                term /= x * x
+                k += 2
+                sign = -sign
+            return total
+
+        pi = 16 * atan_inverse(5) - 4 * atan_inverse(239)
+
+        def cdf(z: Decimal) -> Decimal:
+            x = z / Decimal(2).sqrt()
+            total, k, factorial = Decimal(0), 0, Decimal(1)
+            while True:
+                term = (-1) ** k * x ** (2 * k + 1) / (factorial * (2 * k + 1))
+                if abs(term) < Decimal(10) ** -(digits + 8):
+                    break
+                total += term
+                k += 1
+                factorial *= k
+            return (1 + 2 / pi.sqrt() * total) / 2
+
+        z = Decimal("1.96")
+        for _ in range(8):
+            density = (-(z * z) / 2).exp() / (2 * pi).sqrt()
+            z -= (cdf(z) - Decimal("0.975")) / density
+        return +z
+
+
+def test_z95_is_the_correctly_rounded_normal_quantile() -> None:
+    # A literal, so it is the same on every platform; the math library's
+    # inv_cdf differs by one unit in the last place between platforms.
+    quantile = _normal_quantile_975()
+    assert str(quantile).startswith("1.95996398454005423552459443052055")
+    assert Z95 == float(str(quantile)) == 1.9599639845400543
 
 
 def test_wilson_closed_form() -> None:
