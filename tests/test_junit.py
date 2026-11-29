@@ -9,7 +9,7 @@ import pytest
 from servers import make_settings
 
 from reliability_runner.config import Settings
-from reliability_runner.junit import GATE_SUITE, RUN_SUITE, to_junit_xml
+from reliability_runner.junit import GATE_SUITE, RUN_SUITE, _clean, to_junit_xml
 from reliability_runner.matrix import parse_row
 from reliability_runner.metrics import score_outcomes, wilson_interval
 from reliability_runner.models import (
@@ -320,6 +320,67 @@ def test_invalid_xml_characters_are_replaced_and_details_cut() -> None:
     assert failure is not None and error is not None
     assert failure.attrib["message"] == "bad?byte?[0m"
     assert len(error.attrib["message"]) == MAX_DETAIL_CHARS
+
+
+def _xml_char(code: int) -> bool:
+    """The Char production of XML 1.0 (section 2.2), written as numbers."""
+    return (
+        code in (0x9, 0xA, 0xD)
+        or 0x20 <= code <= 0xD7FF
+        or 0xE000 <= code <= 0xFFFD
+        or 0x10000 <= code <= 0x10FFFF
+    )
+
+
+def test_cleaning_keeps_exactly_the_xml_characters() -> None:
+    # Every code point, lone surrogates included, against the production.
+    every = "".join(map(chr, range(0x110000)))
+    cleaned = _clean(every)
+    assert len(cleaned) == len(every)
+    wrong = [
+        f"U+{code:04X}"
+        for code, char in enumerate(cleaned)
+        if char != (chr(code) if _xml_char(code) else "?")
+    ]
+    assert wrong == []
+
+
+@pytest.mark.parametrize(
+    ("code", "kept"),
+    [
+        (0x0, False),
+        (0x8, False),
+        (0x9, True),
+        (0xA, True),
+        (0xB, False),
+        (0xC, False),
+        (0xD, True),
+        (0xE, False),
+        (0x1F, False),
+        (0x20, True),
+        (0xD7FF, True),
+        (0xD800, False),
+        (0xDFFF, False),
+        (0xE000, True),
+        (0xFFFD, True),
+        (0xFFFE, False),
+        (0xFFFF, False),
+        (0x10000, True),
+        (0x10FFFF, True),
+    ],
+    ids=lambda value: (
+        ("kept" if value else "replaced") if isinstance(value, bool) else f"U+{value:04X}"
+    ),
+)
+def test_cleaning_at_each_range_boundary(code: int, kept: bool) -> None:
+    text = f"a{chr(code)}b"
+    assert _clean(text) == (text if kept else "a?b")
+
+
+def test_kept_boundary_characters_survive_the_report() -> None:
+    name = "".join(map(chr, (0x20, 0xD7FF, 0xE000, 0xFFFD, 0x10000, 0x10FFFF)))
+    score = score_outcomes({"a": [P]}, [1], ErrorPolicy.FAIL, None)
+    assert _parse(to_junit_xml(name, score, None)).attrib["name"] == name
 
 
 # --- run status -------------------------------------------------------------------------

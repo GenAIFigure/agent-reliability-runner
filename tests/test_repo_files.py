@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import tomllib
+import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -421,3 +422,101 @@ def test_quickstart_examples_give_the_documented_result(
             if "strict" in name:
                 for line in strict_lines:
                     assert line in captured.out, (name, line)
+
+
+# --- security policy -------------------------------------------------------------------
+
+REPORT_URL = "https://github.com/GenAIFigure/agent-reliability-runner/security/advisories/new"
+
+
+def test_security_policy_links_the_private_report_form() -> None:
+    # A reporter reaches the form from the policy itself, not only by a description
+    # of where to click.
+    policy = (ROOT / "SECURITY.md").read_text()
+    assert f"]({REPORT_URL})" in policy
+
+
+# --- source text -----------------------------------------------------------------------
+
+# Characters a reader of the source cannot see or cannot tell apart: controls other
+# than tab and newline (Cc), format characters such as bidirectional overrides and
+# zero-width spaces (Cf), surrogates (Cs), private use (Co), unassigned code points
+# (Cn), spaces other than the ASCII space (Zs), line and paragraph separators (Zl,
+# Zp), and the blank fillers, joiners and variation selectors listed below, which
+# fall in other categories. A pattern or string that needs one of them spells it as
+# an escape.
+_HIDDEN_CATEGORIES = {"Cc", "Cf", "Cs", "Co", "Cn", "Zs", "Zl", "Zp"}
+_HIDDEN_RANGES = (
+    (0x034F, 0x034F),  # combining grapheme joiner
+    (0x115F, 0x1160),  # Hangul choseong and jungseong fillers
+    (0x17B4, 0x17B5),  # Khmer inherent vowels
+    (0x180B, 0x180F),  # Mongolian free variation selectors
+    (0x3164, 0x3164),  # Hangul filler
+    (0xFE00, 0xFE0F),  # variation selectors
+    (0xFFA0, 0xFFA0),  # halfwidth Hangul filler
+    (0xFFFD, 0xFFFD),  # replacement character
+    (0xE0100, 0xE01EF),  # variation selectors supplement
+)
+
+
+def _hidden(char: str) -> bool:
+    if char in ("\t", " "):
+        return False
+    code = ord(char)
+    return unicodedata.category(char) in _HIDDEN_CATEGORIES or any(
+        low <= code <= high for low, high in _HIDDEN_RANGES
+    )
+
+
+def hidden_characters(text: str) -> list[str]:
+    """Each character of ``text`` a reader cannot see, as line and code point."""
+    found = []
+    for number, line in enumerate(text.split("\n"), start=1):
+        found.extend(f"line {number}: U+{ord(char):04X}" for char in line if _hidden(char))
+    return found
+
+
+def _source_text(path: Path) -> str:
+    # Decoded without newline translation, which would turn a lone CR into a newline.
+    return path.read_bytes().decode("utf-8")
+
+
+HIDDEN_SAMPLES = [
+    0x0B,
+    0x0D,
+    0xD800,
+    0x200B,
+    0x202E,
+    0xFEFF,
+    0xE000,
+    0xD7FF,
+    0x00A0,
+    0x2028,
+    0x2029,
+    0x034F,
+    0x115F,
+    0x17B4,
+    0x180B,
+    0x3164,
+    0xFE0F,
+    0xFFA0,
+    0xFFFD,
+    0xE0100,
+]
+
+
+def test_the_hidden_character_check_finds_each_kind(tmp_path: Path) -> None:
+    visible = "plain text, a tab\tand " + chr(0xFC) + chr(0x2603) + "\n"
+    assert hidden_characters(visible) == []
+    for code in HIDDEN_SAMPLES:
+        assert hidden_characters(f"ok\nx{chr(code)}y") == [f"line 2: U+{code:04X}"]
+    source = tmp_path / "lone_cr.py"
+    source.write_bytes(b"x = 1\ry = 2\n")
+    assert hidden_characters(_source_text(source)) == ["line 1: U+000D"]
+
+
+@pytest.mark.parametrize(
+    "path", sorted([*ROOT.glob("src/**/*.py"), *ROOT.glob("tests/**/*.py")]), ids=_rel
+)
+def test_python_sources_hold_no_hidden_characters(path: Path) -> None:
+    assert hidden_characters(_source_text(path)) == []

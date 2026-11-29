@@ -126,18 +126,25 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, gzip.compress(b'{"zipped": true}'), Content_Encoding="gzip")
         elif path == "/flaky":
             # Answers ``status`` the first ``fail`` times for ``key``, then echoes.
+            # ``after`` (seconds) or ``after_date`` (seconds from now) sets Retry-After.
+            # Both are read as numbers before the attempt is counted: a value that is
+            # not one gets 400 and counts nothing, and no query text reaches a header.
             key = query.get("key", "default")
-            with self.server.lock:
-                count = self.server.counters.get(key, 0)
-                self.server.counters[key] = count + 1
-            if count < int(query.get("fail", "1")):
-                extra: dict[str, str] = {}
+            extra: dict[str, str] = {}
+            try:
                 if "after" in query:
-                    extra["Retry_After"] = query["after"]
+                    extra["Retry_After"] = str(int(query["after"]))
                 elif "after_date" in query:
                     extra["Retry_After"] = formatdate(
                         time.time() + float(query["after_date"]), usegmt=True
                     )
+            except ValueError:
+                self._send(400, b'{"error": "after and after_date must be numbers"}')
+                return
+            with self.server.lock:
+                count = self.server.counters.get(key, 0)
+                self.server.counters[key] = count + 1
+            if count < int(query.get("fail", "1")):
                 self._send(int(query.get("status", "429")), b'{"error": "busy"}', **extra)
             else:
                 self._send(200, json.dumps({"attempt": count + 1, "received": body}).encode())

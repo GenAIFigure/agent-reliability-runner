@@ -699,11 +699,14 @@ async def test_checker_must_be_allowed_for_every_secret_the_target_uses(
     if refused is None:
         await validate_checker_for_submit(checker, s, pool=POOL, target=target)
         return
-    with pytest.raises(ValueError, match=f"the target uses {refused}, which is not bound") as info:
+    with pytest.raises(ValueError) as info:
         await validate_checker_for_submit(checker, s, pool=POOL, target=target)
-    assert "judge.example.com:443" in str(info.value)
-    for value in ("agent-key-123", "shared-key-456", "local-key-789"):
-        assert value not in str(info.value)
+    # The whole message: it names the variable and the checker origin, no value.
+    assert str(info.value) == (
+        f"the target uses {refused}, which is not bound to the checker origin "
+        f"judge.example.com:443, so its output is not forwarded (list the origin "
+        f"in {refused}_HOSTS)"
+    )
     # Without the target the rule cannot apply (callers that do not pass it yet).
     await validate_checker_for_submit(checker, s, pool=POOL)
 
