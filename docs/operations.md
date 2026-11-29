@@ -4,7 +4,7 @@ How to deploy, watch, back up and upgrade a runner server. Settings are in [Conf
 
 ## Deploy
 
-The image is built from the `Dockerfile` in the repository: Python 3.12 slim, pinned by digest, the project installed from `uv.lock`, running as uid 10001 with `RUNNER_DB_PATH=/data/runner.db`, `RUNNER_ALLOW_COMMAND_TARGETS=false` and a volume at `/data`. It serves on port 8080 with `uvicorn reliability_runner.app:create_app --factory`.
+The image is built from the `Dockerfile` in the repository: Python 3.12 slim, pinned by digest, the project installed from `uv.lock`, running as uid 10001 with `RUNNER_DB_PATH=/data/runner.db`, `RUNNER_ALLOW_COMMAND_TARGETS=false` and a volume at `/data`. It serves on port 8080 with `uvicorn reliability_runner.app:create_app --factory`. The pinned base can lag Debian security fixes, so the runtime stage applies them when the image is built (`apt-get upgrade`); rebuild the image to pick up later fixes. Two builds made at different times can therefore differ in their Debian packages.
 
 `compose.yaml` starts the runner and the stub agent for the quick start. Before anyone else can reach the server, change the three settings that `compose.yaml` sets for the quick start only:
 

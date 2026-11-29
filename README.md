@@ -30,7 +30,7 @@ An agent that passes a task 8 times in 10 has a pass@3 of 1.000, but a pass^3 of
 
 Two paths from a fresh clone to a first real result: Docker Compose, or local mode with [uv](https://docs.astral.sh/uv/). Both start a seeded stub agent that behaves like a typical flaky agent (one task always works, one works 8 times in 10, one 4 times in 10, one never) and run a spec that passes its gate and one that fails it.
 
-Measured on 29 November 2026 on an Apple silicon Mac, from a fresh copy of the repository to both results: 11 s with uv starting from an empty package cache (all 40 packages downloaded), and 28 s with Docker Compose, 13 s of it the image build without build cache. For the Compose path the base images (`python:3.12-slim` and the pinned uv image) were already on the machine; a first pull adds their download time.
+Measured on 29 November 2026 on an Apple silicon Mac, from a fresh copy of the repository to both results: 11 s with uv starting from an empty package cache (all 40 packages downloaded), and 25 s with Docker Compose, 11 s of it the image build without build cache, which also applies the Debian security updates. For the Compose path the base images (`python:3.12-slim` and the pinned uv image) were already on the machine; a first pull adds their download time.
 
 ### With Docker Compose
 

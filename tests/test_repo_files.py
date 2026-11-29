@@ -194,6 +194,39 @@ def test_image_build_inputs_are_pinned() -> None:
         assert f'{{ name = "{name}", specifier = "==' in lock, name
 
 
+def _dockerfile_instructions() -> list[str]:
+    """The Dockerfile's instructions, continuation lines joined, comments left out."""
+    lines = [
+        line
+        for line in (ROOT / "Dockerfile").read_text().splitlines()
+        if not line.lstrip().startswith("#")
+    ]
+    joined = re.sub(r"\\\n\s*", " ", "\n".join(lines))
+    return [line.strip() for line in joined.splitlines() if line.strip()]
+
+
+def test_runtime_image_applies_debian_security_updates_as_root() -> None:
+    # The pinned base can lag Debian security fixes, so the runtime stage upgrades
+    # its packages at build time, before it drops to the non-root user, and keeps no
+    # package lists in the image.
+    steps = _dockerfile_instructions()
+    starts = [index for index, step in enumerate(steps) if step.startswith("FROM ")]
+    runtime = steps[starts[-1] :]
+    assert re.fullmatch(r"FROM python:3\.12-slim@sha256:[0-9a-f]{64}", runtime[0])
+    upgrades = [
+        index
+        for index, step in enumerate(runtime)
+        if step.startswith("RUN ") and "apt-get upgrade -y" in step
+    ]
+    assert len(upgrades) == 1
+    layer = runtime[upgrades[0]]
+    assert "apt-get update" in layer
+    assert "DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends" in layer
+    assert layer.endswith("rm -rf /var/lib/apt/lists/*")
+    user = next(index for index, step in enumerate(runtime) if step.startswith("USER "))
+    assert upgrades[0] < user
+
+
 # --- version and changelog -------------------------------------------------------------
 
 
